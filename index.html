@@ -1,3 +1,4 @@
+
 <!DOCTYPE html>
 <html lang="fr">
 <head>
@@ -190,7 +191,7 @@
       { code: "61020", caption: "Centre médical CARENA" },
       { code: "61021", caption: "SERVICE QHSSE - Frais généraux" },
       { code: "61022", caption: "Parc à tôles N°2" },
-      { code: "61023", caption: "station lavage" },
+      { code: "61023", caption: "Station lavage" },
       { code: "61024", caption: "Bâtiment Electricité" },
       { code: "61025", caption: "Bureaux Administration" },
       { code: "61026", caption: "Hangar Mag. Bois" },
@@ -702,11 +703,54 @@
       { code: "87047", caption: "Consom. vedette Samba" },
       { code: "87048", caption: "Consom. vedette Gbele" },
       { code: "87068", caption: "Conso. Remorqueur Ebra" },
-      { code: "87072", caption: "Consom. remorqueur Abroka" }
+      { code: "87072", caption: "Conso. remorqueur Abroka" }
     ];
 
     function normalizeStr(str) {
       return str.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+    }
+
+    function escapeRegex(str) {
+      return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    }
+
+    function highlightText(originalText, words) {
+      if (!words.length) return originalText;
+      const normText = normalizeStr(originalText);
+      const ranges = [];
+
+      words.forEach(w => {
+        if (!w) return;
+        const escaped = escapeRegex(w);
+        const regex = new RegExp(escaped, 'g');
+        let match;
+        while ((match = regex.exec(normText)) !== null) {
+          ranges.push([match.index, match.index + match[0].length]);
+        }
+      });
+
+      if (!ranges.length) return originalText;
+
+      ranges.sort((a, b) => a[0] - b[0]);
+      const merged = [ranges[0]];
+      for (let i = 1; i < ranges.length; i++) {
+        const prev = merged[merged.length - 1];
+        if (ranges[i][0] <= prev[1]) {
+          prev[1] = Math.max(prev[1], ranges[i][1]);
+        } else {
+          merged.push(ranges[i]);
+        }
+      }
+
+      let result = '';
+      let cursor = 0;
+      for (const [start, end] of merged) {
+        result += originalText.slice(cursor, start);
+        result += `<span class="highlight">${originalText.slice(start, end)}</span>`;
+        cursor = end;
+      }
+      result += originalText.slice(cursor);
+      return result;
     }
 
     const searchInput = document.getElementById('searchInput');
@@ -717,15 +761,16 @@
       const cleanQuery = normalizeStr(query.trim());
       resultsList.innerHTML = "";
 
+      const queryWords = cleanQuery ? cleanQuery.split(/\s+/) : [];
+
       const filtered = items.filter(item => {
+        if (!queryWords.length) return true;
         const cleanCode = normalizeStr(item.code);
         const cleanCaption = normalizeStr(item.caption);
-        
-        const queryWords = cleanQuery.split(/\s+/);
+
         return queryWords.every(word => {
-          // Gère automatiquement le singulier/pluriel (ex: "caniveau" trouve "caniveaux")
           const singularWord = word.replace(/[sx]$/, '');
-          return cleanCode.includes(word) || cleanCaption.includes(word) || 
+          return cleanCode.includes(word) || cleanCaption.includes(word) ||
                  (singularWord.length > 2 && cleanCaption.includes(singularWord));
         });
       });
@@ -741,11 +786,9 @@
         const card = document.createElement('div');
         card.className = 'card';
 
-        let captionHTML = item.caption;
-        if (cleanQuery !== "") {
-          const regex = new RegExp(`(${cleanQuery.split(/\s+/).join('|')})`, 'gi');
-          captionHTML = item.caption.replace(regex, '<span class="highlight">$1</span>');
-        }
+        const captionHTML = queryWords.length
+          ? highlightText(item.caption, queryWords)
+          : item.caption;
 
         card.innerHTML = `
           <div class="card-caption">${captionHTML}</div>
