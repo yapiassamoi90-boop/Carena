@@ -1,4 +1,4 @@
-const CACHE_NAME = 'designations-v2';
+const CACHE_NAME = 'designations-v3';
 const ASSETS_TO_CACHE = [
   './',
   './index.html',
@@ -33,8 +33,23 @@ self.addEventListener('activate', (event) => {
   self.clients.claim();
 });
 
-// Interception des requêtes pour le fonctionnement hors-ligne
+// Interception des requêtes : réseau d'abord pour le HTML, sinon cache
 self.addEventListener('fetch', (event) => {
+  if (event.request.mode === 'navigate' || event.request.url.endsWith('.html')) {
+    event.respondWith(
+      fetch(event.request)
+        .then((networkResponse) => {
+          const responseClone = networkResponse.clone();
+          caches.open(CACHE_NAME).then((cache) => {
+            cache.put(event.request, responseClone);
+          });
+          return networkResponse;
+        })
+        .catch(() => caches.match(event.request))
+    );
+    return;
+  }
+
   event.respondWith(
     caches.match(event.request).then((cachedResponse) => {
       return cachedResponse || fetch(event.request);
