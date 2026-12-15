@@ -1,816 +1,1186 @@
+import makeWASocket, {
+  DisconnectReason,
+  fetchLatestBaileysVersion,
+  downloadContentFromMessage
+} from '@whiskeysockets/baileys';
+import { Boom } from '@hapi/boom';
+import QRCode from 'qrcode';
+import pino from 'pino';
+import express from 'express';
+import cron from 'node-cron';
+import Groq, { toFile } from 'groq-sdk';
+import admin from 'firebase-admin';
+import ffmpegPath from 'ffmpeg-static';
+import { readFileSync, existsSync, promises as fs } from 'fs';
+import path from 'path';
+import os from 'os';
+import { spawn } from 'child_process';
 
-<!DOCTYPE html>
-<html lang="fr">
-<head>
-  <meta charset="UTF-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>Recherche Désignations & Numéros</title>
-  <link rel="manifest" href="manifest.json">
-  <meta name="theme-color" content="#2563eb">
-  <style>
-    :root {
-      --bg-gradient: linear-gradient(135deg, #1e3a8a 0%, #2563eb 50%, #3b82f6 100%);
-      --card-bg: #ffffff;
-      --text: #1e293b;
-      --text-muted: #64748b;
-      --primary: #2563eb;
-      --accent: #d97706;
-      --accent-bg: #fef3c7;
-      --border: #e2e8f0;
+const PORT = Number(process.env.PORT || 10000);
+const BOT_NAME = process.env.BOT_NAME || 'HBOT';
+const CREATOR_NAME = process.env.CREATOR_NAME || 'ASSAMOI Yapi Hyppolite informaticien développeur d’applications';
+const GROQ_API_KEY = process.env.GROQ_API_KEY || '';
+const GROQ_MODEL = process.env.GROQ_MODEL || 'openai/gpt-oss-120b';
+const GROQ_VISION_MODEL = process.env.GROQ_VISION_MODEL || 'meta-llama/llama-4-scout-17b-16e-instruct';
+const WHISPER_MODEL = process.env.WHISPER_MODEL || 'whisper-large-v3-turbo';
+const VOICE_REPLY_ENABLED = String(process.env.VOICE_REPLY_ENABLED ?? 'true').toLowerCase() === 'true';
+const WHATSAPP_GROUP_ID = process.env.WHATSAPP_GROUP_ID || '22567647800-1546850208@g.us';
+const MAX_HISTORY = 12;
+const MAX_CONVERSATIONS = 500;
+const MAX_GROUP_MEMORY = 120;
+const AUTH_DIR = process.env.AUTH_DIR || './auth_info';
+const TIME_ZONE = 'Africa/Abidjan';
+const COTISATION_MENSUELLE = 400;
+const MOIS_DEBUT_COTISATION = { year: 2026, month: 10 }; // Début octobre 2026, sans date de fin
+const WATCHDOG_INTERVAL_MS = 45000;
+const STALE_CONNECTION_MS = 180000;
+
+let sock = null;
+let latestQR = null;
+let qrDataURL = null;
+let whatsappConnected = false;
+let connexionEnCours = false;
+let connectionGeneration = 0;
+let reconnectTimer = null;
+let reconnectAttempts = 0;
+let lastActivityAt = Date.now();
+const conversations = new Map();
+
+const LISTE_OFFICIELLE_MEMBRES = [
+  "Respo Joanna",
+  "Chantre Lili",
+  "Chantre Sea Franck",
+  "Respo Assamoi",
+  "Chantre madame Assamoi",
+  "Respo Armand",
+  "Maestro Ange",
+  "Chantre Maman Anne",
+  "Chantre maman DIBY",
+  "Chantre Berenice",
+  "Chantre Nancy",
+  "Chantre Maman Diallo",
+  "Maestro issouph",
+  "Chantre Koulate jean Christ",
+  "Chantre maman M’BROH",
+  "Maestro Samuel",
+  "Chantre Marina",
+  "RESPO DJE",
+  "Chantre Evodie",
+  "Chantre Stéphane"
+];
+
+let groq = null;
+if (GROQ_API_KEY) {
+  groq = new Groq({ apiKey: GROQ_API_KEY });
+  console.log('✅ Clé Groq configurée.');
+}
+
+let db = null;
+try {
+  if (!admin.apps.length) {
+    const candidates = ['/etc/secrets/serviceAccountKey.json', './serviceAccountKey.json'];
+    const serviceAccountPath = candidates.find(file => existsSync(file));
+    if (serviceAccountPath) {
+      admin.initializeApp({ credential: admin.credential.cert(JSON.parse(readFileSync(serviceAccountPath, 'utf8'))) });
+    } else if (process.env.FIREBASE_SERVICE_ACCOUNT_JSON) {
+      admin.initializeApp({ credential: admin.credential.cert(JSON.parse(process.env.FIREBASE_SERVICE_ACCOUNT_JSON)) });
+    }
+  }
+  if (admin.apps.length) db = admin.firestore();
+} catch (error) {
+  console.error('❌ Erreur Firebase :', error.message);
+}
+
+async function useFirebaseAuthState() {
+  const baseDir = AUTH_DIR;
+  if (!existsSync(baseDir)) await fs.mkdir(baseDir, { recursive: true });
+  const readData = async (file) => {
+    try {
+      if (db) {
+        const docRef = db.collection('whatsapp_auth').doc(file.replace(/[/\\.]/g, '_'));
+        const doc = await docRef.get();
+        if (doc.exists && doc.data()?.content) {
+          return JSON.parse(doc.data().content, (k, v) => v?.type === 'Buffer' ? Buffer.from(v.data) : v);
+        }
+      }
+      const filePath = path.join(baseDir, file);
+      if (existsSync(filePath)) return JSON.parse(await fs.readFile(filePath, 'utf8'));
+    } catch (e) { console.error(`Erreur lecture auth ${file}:`, e.message); }
+    return null;
+  };
+  const writeData = async (data, file) => {
+    try {
+      const filePath = path.join(baseDir, file);
+      const stringified = JSON.stringify(data, (k, v) => v instanceof Buffer ? { type: 'Buffer', data: Array.from(v) } : v);
+      await fs.writeFile(filePath, stringified, 'utf8');
+      if (db) {
+        await db.collection('whatsapp_auth').doc(file.replace(/[/\\.]/g, '_')).set({ content: stringified, updatedAt: new Date() });
+      }
+    } catch (e) { console.error(`Erreur écriture auth ${file}:`, e.message); }
+  };
+  const creds = (await readData('creds.json')) || (await import('@whiskeysockets/baileys')).initAuthCreds();
+  return {
+    state: {
+      creds,
+      keys: {
+        get: async (type, ids) => {
+          const data = {};
+          for (const id of ids) data[id] = await readData(`${type}-${id}.json`);
+          return data;
+        },
+        set: async (data) => {
+          const tasks = [];
+          for (const category of Object.keys(data)) {
+            for (const id of Object.keys(data[category])) {
+              tasks.push(data[category][id] ? writeData(data[category][id], `${category}-${id}.json`) : fs.unlink(path.join(AUTH_DIR, `${category}-${id}.json`)).catch(() => {}));
+            }
+          }
+          await Promise.all(tasks);
+        }
+      }
+    },
+    saveCreds: () => writeData(creds, 'creds.json')
+  };
+}
+
+const SYSTEM_PROMPT = `Tu es ${BOT_NAME}, un assistant WhatsApp intelligent, chaleureux et bienveillant, créé et développé par ${CREATOR_NAME}. Réponds en français simple et naturel avec modération d'emojis.`;
+
+function nettoyerTexte(texte = '') {
+  return String(texte).replace(/\r/g, '').replace(/[ \t]+\n/g, '\n').trim();
+}
+
+function obtenirDateAbidjan(date = new Date()) {
+  return new Intl.DateTimeFormat('fr-FR', {
+    timeZone: TIME_ZONE,
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric',
+    hour: '2-digit',
+    minute: '2-digit',
+    second: '2-digit'
+  }).format(date);
+}
+
+function obtenirPartsAbidjan(date = new Date()) {
+  const parts = new Intl.DateTimeFormat('fr-FR', {
+    timeZone: TIME_ZONE,
+    day: '2-digit',
+    month: '2-digit',
+    year: 'numeric'
+  }).formatToParts(date);
+  return {
+    day: Number(parts.find(p => p.type === 'day')?.value || 1),
+    month: Number(parts.find(p => p.type === 'month')?.value || 10),
+    year: Number(parts.find(p => p.type === 'year')?.value || 2026)
+  };
+}
+
+function obtenirMoisAnneeAbidjan(date = new Date()) {
+  const { month, year } = obtenirPartsAbidjan(date);
+  return { year, month };
+}
+
+function calculerMoisAttendusDepuisDebut(date = new Date()) {
+  const { year, month } = obtenirMoisAnneeAbidjan(date);
+  const ecartMois = (year - MOIS_DEBUT_COTISATION.year) * 12 + (month - MOIS_DEBUT_COTISATION.month) + 1;
+  return Math.max(1, ecartMois);
+}
+
+function obtenirMessageReel(message) {
+  let contenu = message?.message;
+  while (contenu) {
+    if (contenu.ephemeralMessage?.message) { contenu = contenu.ephemeralMessage.message; continue; }
+    if (contenu.viewOnceMessage?.message) { contenu = contenu.viewOnceMessage.message; continue; }
+    if (contenu.viewOnceMessageV2?.message) { contenu = contenu.viewOnceMessageV2.message; continue; }
+    break;
+  }
+  return contenu || {};
+}
+
+function obtenirTexteMessage(message) {
+  const contenu = obtenirMessageReel(message);
+  return (
+    contenu.conversation ||
+    contenu.extendedTextMessage?.text ||
+    contenu.imageMessage?.caption ||
+    contenu.videoMessage?.caption ||
+    ''
+  ).trim();
+}
+
+function extraireCommande(texte = '') {
+  const match = String(texte).trim().match(/!\s*(aide|help|id|status|etat|resetia|programme|passage|dimanche|cotisation|cotisations|c|setprogramme|retard|impayes|statut|bilan|medit)\b/i);
+  return match ? `!${match[1].toLowerCase()}` : null;
+}
+
+function estCommande(texte = '') {
+  return Boolean(extraireCommande(texte));
+}
+
+function estMessageDeMoi(message) { return message?.key?.fromMe === true; }
+function estMessageDeGroupe(message) { return String(message?.key?.remoteJid || '').endsWith('@g.us'); }
+function obtenirConversationId(message) {
+  const jid = message?.key?.remoteJid || '';
+  const p = message?.key?.participant || '';
+  return estMessageDeGroupe(message) ? `${jid}:${p}` : jid;
+}
+function obtenirJid(message) { return message?.key?.remoteJid || ''; }
+
+function contientNomBot(texte = '') {
+  return /\b(h[\s-]?bot|bot)\b/i.test(String(texte || ''));
+}
+
+// Détection élargie pour les transcriptions vocales (Whisper) en groupe
+function contientNomBotVocal(texte = '') {
+  const propre = String(texte || '')
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase();
+  return (
+    /\b(h[\s-]?bot|a[\s-]?bot|ash[\s-]?bot|hbeaute|hbeauté|bot)\b/i.test(propre) ||
+    /(?:^|[\s,.:;!?-])hb(?:[\s,.:;!?-]|$)/i.test(propre)
+  );
+}
+
+function estMentionBot(texte = '', message = null, estVocal = false) {
+  const contenu = message ? obtenirMessageReel(message) : {};
+  const mentionedJids =
+    contenu.extendedTextMessage?.contextInfo?.mentionedJid ||
+    contenu.imageMessage?.contextInfo?.mentionedJid ||
+    contenu.audioMessage?.contextInfo?.mentionedJid ||
+    [];
+
+  const botNumero = (sock?.user?.id || '').split(':')[0].split('@')[0];
+  const mentionneParJid = botNumero
+    ? mentionedJids.some((jid) => String(jid).includes(botNumero))
+    : false;
+
+  return mentionneParJid || (estVocal ? contientNomBotVocal(texte) : contientNomBot(texte));
+}
+
+function retirerNomBot(texte = '') {
+  return String(texte || '')
+    .replace(/@?(h[\s-]?bot|a[\s-]?bot|ash[\s-]?bot|hbeauté|hbeaute|bot)\b/gi, '')
+    .replace(/(?:^|[\s,.:;!?-])hb(?=[\s,.:;!?-]|$)/gi, ' ')
+    .replace(/^[\s,.:;!?-]+|[\s,.:;!?-]+$/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function estMessageAudio(message) {
+  const c = obtenirMessageReel(message);
+  return Boolean(c.audioMessage || c.pttMessage);
+}
+
+function obtenirHistorique(id) {
+  if (!conversations.has(id)) conversations.set(id, []);
+  return conversations.get(id);
+}
+
+function ajouterHistorique(id, role, content) {
+  const h = obtenirHistorique(id);
+  h.push({ role, content });
+  while (h.length > MAX_HISTORY * 2) h.shift();
+  while (conversations.size > MAX_CONVERSATIONS) {
+    const oldestKey = conversations.keys().next().value;
+    conversations.delete(oldestKey);
+  }
+}
+
+function reinitialiserHistorique(id) { conversations.delete(id); }
+
+async function genererIA(texte, conversationId, options = {}) {
+  if (!groq) return 'Service IA non configuré.';
+  const historique = obtenirHistorique(conversationId);
+  try {
+    const reponse = await groq.chat.completions.create({
+      model: options.model || GROQ_MODEL,
+      messages: [{ role: 'system', content: SYSTEM_PROMPT }, ...historique, { role: 'user', content: texte }],
+      max_completion_tokens: 1200
+    });
+    const resultat = nettoyerTexte(reponse.choices?.[0]?.message?.content || '');
+    ajouterHistorique(conversationId, 'user', texte);
+    ajouterHistorique(conversationId, 'assistant', resultat);
+    return resultat;
+  } catch {
+    return 'Je rencontre un problème technique.';
+  }
+}
+
+async function envoyerTexte(jid, texte) {
+  if (!sock || !whatsappConnected) return false;
+  try { await sock.sendMessage(jid, { text: String(texte) }); return true; } catch { return false; }
+}
+
+async function envoyerReponse(jid, texte, messageOriginal = null) {
+  if (!sock || !whatsappConnected) return false;
+  try {
+    const options = messageOriginal?.key ? { quoted: messageOriginal } : {};
+    await sock.sendMessage(jid, { text: texte, ...options });
+    return true;
+  } catch { return false; }
+}
+
+async function telechargerMedia(message, type) {
+  const contenu = obtenirMessageReel(message);
+  const media = type === 'audio' ? (contenu.audioMessage || contenu.pttMessage) : contenu.imageMessage;
+  const stream = await downloadContentFromMessage(media, type);
+  const morceaux = [];
+  for await (const m of stream) morceaux.push(m);
+  return Buffer.concat(morceaux);
+}
+
+async function transcrireAudio(buffer) {
+  const fichier = await toFile(buffer, 'message.ogg', { type: 'audio/ogg' });
+  const resultat = await groq.audio.transcriptions.create({
+    file: fichier,
+    model: WHISPER_MODEL,
+    language: 'fr',
+    response_format: 'text'
+  });
+  return typeof resultat === 'string' ? resultat : resultat.text || '';
+}
+
+function decouperTexteVocal(texte = '', maxLen = 220) {
+  const propre = nettoyerTexte(texte)
+    .replace(/[*_#`~>]/g, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!propre) return [];
+  const morceaux = [];
+  const phrases = propre.match(/[^.!?]+[.!?]?/g) || [propre];
+  let courant = '';
+  for (const phrase of phrases) {
+    const p = phrase.trim();
+    if (!p) continue;
+    if (p.length > maxLen) {
+      if (courant) { morceaux.push(courant); courant = ''; }
+      for (let i = 0; i < p.length; i += maxLen) {
+        morceaux.push(p.slice(i, i + maxLen).trim());
+      }
+      continue;
+    }
+    const candidat = courant ? `${courant} ${p}` : p;
+    if (candidat.length <= maxLen) {
+      courant = candidat;
+    } else {
+      morceaux.push(courant);
+      courant = p;
+    }
+  }
+  if (courant) morceaux.push(courant);
+  return morceaux.slice(0, 6);
+}
+
+async function genererAudioMp3(texte) {
+  const segments = decouperTexteVocal(texte, 220);
+  if (!segments.length) throw new Error('Texte vocal vide');
+
+  const buffersMp3 = [];
+  for (const segment of segments) {
+    const url = `https://translate.google.com/translate_tts?ie=UTF-8&q=${encodeURIComponent(segment)}&tl=fr&client=gtx`;
+    const reponse = await fetch(url, {
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64)' }
+    });
+    if (!reponse.ok) throw new Error('Erreur TTS réseau');
+    buffersMp3.push(Buffer.from(await reponse.arrayBuffer()));
+  }
+
+  return Buffer.concat(buffersMp3);
+}
+
+async function convertirMp3EnOgg(mp3Buffer) {
+  const dossier = await fs.mkdtemp(path.join(os.tmpdir(), 'hbot-'));
+  const mp3Path = path.join(dossier, 'input.mp3');
+  const oggPath = path.join(dossier, 'output.ogg');
+  try {
+    await fs.writeFile(mp3Path, mp3Buffer);
+    await new Promise((resolve, reject) => {
+      const proc = spawn(ffmpegPath, [
+        '-y',
+        '-i', mp3Path,
+        '-vn',
+        '-ac', '1',
+        '-ar', '48000',
+        '-c:a', 'libopus',
+        '-b:a', '32k',
+        '-f', 'ogg',
+        oggPath
+      ]);
+      proc.on('close', code => (code === 0 ? resolve() : reject(new Error(`ffmpeg code ${code}`))));
+    });
+    return await fs.readFile(oggPath);
+  } finally {
+    await fs.rm(dossier, { recursive: true, force: true });
+  }
+}
+
+async function envoyerReponseVocale(jid, texte, messageOriginal = null) {
+  if (!sock || !whatsappConnected) return false;
+  if (!VOICE_REPLY_ENABLED) {
+    return envoyerReponse(jid, texte, messageOriginal);
+  }
+  try {
+    const mp3 = await genererAudioMp3(texte);
+    const ogg = await convertirMp3EnOgg(mp3);
+    const options = messageOriginal?.key ? { quoted: messageOriginal } : {};
+    await sock.sendMessage(jid, {
+      audio: ogg,
+      mimetype: 'audio/ogg; codecs=opus',
+      ptt: true,
+      ...options
+    });
+    return true;
+  } catch (err) {
+    console.error('Erreur génération vocale :', err.message);
+    return envoyerReponse(jid, 'Désolé, je n’ai pas pu générer la réponse vocale pour le moment.', messageOriginal);
+  }
+}
+
+function encoderJid(jid) { return Buffer.from(jid).toString('base64url'); }
+
+async function ajouterMemoireGroupe(jid, texte) {
+  if (!db || !jid || !texte) return;
+  try {
+    const ref = db.collection('hbot2_group_memory').doc(encoderJid(jid));
+    await db.runTransaction(async t => {
+      const snap = await t.get(ref);
+      const old = snap.exists ? snap.data().items || [] : [];
+      const items = [...old, { text: texte.slice(0, 1000), date: new Date().toISOString() }].slice(-MAX_GROUP_MEMORY);
+      t.set(ref, { jid, items, updatedAt: admin.firestore.FieldValue.serverTimestamp() });
+    });
+  } catch {}
+}
+
+async function lireMemoireGroupe(jid) {
+  if (!db) return [];
+  try {
+    const s = await db.collection('hbot2_group_memory').doc(encoderJid(jid)).get();
+    return s.exists ? s.data().items || [] : [];
+  } catch { return []; }
+}
+
+function obtenirNomTransaction(data) {
+  return String(data.name || data.memberName || data.nom || data.member || data.membre || 'Membre').trim();
+}
+
+function obtenirMontantTransaction(data) {
+  return Number(data.amount || data.montant || 0);
+}
+
+function formaterMontant(montant) {
+  return new Intl.NumberFormat('fr-FR', { maximumFractionDigits: 0 }).format(montant);
+}
+
+function normaliserNom(nom = '') {
+  return String(nom)
+    .normalize('NFD')
+    .replace(/[\u0300-\u036f]/g, '')
+    .toLowerCase()
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function estJoanna(nom = '') {
+  return normaliserNom(nom).includes('joanna');
+}
+
+function placerJoannaEnTete(liste, getNomFn = (x) => x.nom) {
+  const joannaItems = [];
+  const autresItems = [];
+  for (const item of liste) {
+    if (estJoanna(getNomFn(item))) {
+      joannaItems.push(item);
+    } else {
+      autresItems.push(item);
+    }
+  }
+  return [...joannaItems, ...autresItems];
+}
+
+async function getCotisationsReport() {
+  if (!db) return '⚠️ Firebase indisponible.';
+  try {
+    const snapshot = await db.collection('transactions').get();
+    if (snapshot.empty) return '📊 *TOTAL DES COTISATIONS* 🪙\nAucune cotisation enregistrée.';
+
+    const totauxParMembre = {};
+    let joannaTotal = 0;
+    let nomExactJoanna = 'Respo Joanna';
+
+    snapshot.docs.forEach(doc => {
+      const data = doc.data();
+      const nomBrut = obtenirNomTransaction(data);
+      const montant = obtenirMontantTransaction(data);
+      if (estJoanna(nomBrut)) {
+        joannaTotal += montant;
+        if (nomBrut.length > nomExactJoanna.length) nomExactJoanna = nomBrut;
+      } else {
+        totauxParMembre[nomBrut] = (totauxParMembre[nomBrut] || 0) + montant;
+      }
+    });
+
+    const autres = Object.keys(totauxParMembre)
+      .map(nom => ({ nom, total: totauxParMembre[nom] }))
+      .sort((a, b) => b.total - a.total);
+
+    const classement = [];
+    if (joannaTotal > 0) classement.push({ nom: nomExactJoanna, total: joannaTotal });
+    classement.push(...autres);
+
+    const lignes = classement.map((item, index) => `${index === 0 ? '🥇' : '✅'} *${item.nom}* : *${formaterMontant(item.total)} FCFA*`);
+    return [
+      '📊 *TOTAL DES COTISATIONS PAR MEMBRE* 🪙',
+      '',
+      ...lignes,
+      '',
+      '💡 Cotisation continue (400 FCFA / mois depuis oct. 2026). Merci pour votre fidélité ! 🙏✨'
+    ].join('\n');
+  } catch {
+    return '❌ Erreur récupération cotisations.';
+  }
+}
+
+async function getStatutsCotisationsReport() {
+  if (!db) return '⚠️ Firebase indisponible.';
+  try {
+    const txSnap = await db.collection('transactions').get();
+
+    const totauxParCle = new Map();
+    const montantsParMembre = new Map();
+
+    txSnap.docs.forEach((doc) => {
+      const data = doc.data();
+      const nom = obtenirNomTransaction(data);
+      const montant = obtenirMontantTransaction(data);
+      const cle = normaliserNom(nom);
+      if (cle) {
+        totauxParCle.set(cle, (totauxParCle.get(cle) || 0) + montant);
+        if (!montantsParMembre.has(cle)) montantsParMembre.set(cle, []);
+        montantsParMembre.get(cle).push(montant);
+      }
+    });
+
+    const maintenant = new Date();
+    const moisAttendusADate = calculerMoisAttendusDepuisDebut(maintenant);
+    const attenduADate = moisAttendusADate * COTISATION_MENSUELLE;
+
+    const aJour = [];
+    const enRetardPartiel = [];
+    const rienDonne = [];
+
+    for (const membre of LISTE_OFFICIELLE_MEMBRES) {
+      const cleMembre = normaliserNom(membre);
+      let total = totauxParCle.get(cleMembre) || 0;
+      let listeVersements = montantsParMembre.get(cleMembre) || [];
+
+      if (total === 0) {
+        for (const [cleTx, val] of totauxParCle.entries()) {
+          if (cleTx.includes(cleMembre) || cleMembre.includes(cleTx)) {
+            total += val;
+            listeVersements = listeVersements.concat(montantsParMembre.get(cleTx) || []);
+          }
+        }
+      }
+
+      const moisCouverts = Math.floor(total / COTISATION_MENSUELLE);
+      const restePourDate = Math.max(0, attenduADate - total);
+      const avanceFCFA = Math.max(0, total - attenduADate);
+      const dernierePaie = listeVersements.length ? listeVersements[listeVersements.length - 1] : 0;
+      const montantSuggeré = dernierePaie >= COTISATION_MENSUELLE ? dernierePaie : COTISATION_MENSUELLE;
+
+      if (total >= attenduADate) {
+        aJour.push({
+          membre,
+          total,
+          moisCouverts,
+          avanceFCFA,
+          montantSuggeré
+        });
+      } else if (total > 0) {
+        enRetardPartiel.push({
+          membre,
+          total,
+          moisCouverts,
+          restePourDate,
+          montantSuggeré
+        });
+      } else {
+        rienDonne.push({
+          membre,
+          restePourDate: attenduADate,
+          montantSuggeré: COTISATION_MENSUELLE
+        });
+      }
     }
 
-    * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; }
+    const aJourTries = placerJoannaEnTete(
+      aJour.sort((a, b) => b.total - a.total),
+      (x) => x.membre
+    );
+    const retardPartielTries = placerJoannaEnTete(
+      enRetardPartiel.sort((a, b) => b.total - a.total),
+      (x) => x.membre
+    );
+    const rienDonneTries = placerJoannaEnTete(rienDonne, (x) => x.membre);
 
-    body {
-      background: var(--bg-gradient);
-      color: var(--text);
-      display: flex;
-      flex-direction: column;
-      align-items: center;
-      min-height: 100vh;
-      padding: 1.5rem 1rem;
-      background-attachment: fixed;
-    }
+    const totalEnRetard = retardPartielTries.length + rienDonneTries.length;
 
-    header {
-      width: 100%;
-      max-width: 600px;
-      margin-bottom: 1.5rem;
-      text-align: center;
-    }
+    const formaterFicheAJour = (x, idx) => {
+      const puce = idx === 0 && estJoanna(x.membre) ? '🥇' : '•';
+      const detailAvance = x.avanceFCFA > 0 ? ` | ✨ Avance : +${formaterMontant(x.avanceFCFA)} FCFA` : ' | ✅ À jour à date';
+      return [
+        `${puce} *${x.membre}*`,
+        `   └ Montant : *${formaterMontant(x.total)} FCFA* (${x.moisCouverts} mois couverts)${detailAvance} | 🔮 Prochaine paie : ~${formaterMontant(x.montantSuggeré)} FCFA`
+      ].join('\n');
+    };
 
-    header h1 {
-      font-size: 1.6rem;
-      color: #ffffff;
-      margin-bottom: 0.25rem;
-      text-shadow: 0 2px 4px rgba(0,0,0,0.2);
-    }
+    const formaterFicheRetard = (x, idx) => {
+      const puce = idx === 0 && estJoanna(x.membre) ? '🥇' : '•';
+      return [
+        `${puce} *${x.membre}*`,
+        `   └ Montant : *${formaterMontant(x.total)} FCFA* (${x.moisCouverts} mois couverts) | ⚠️ Manque à date : *${formaterMontant(x.restePourDate)} FCFA*`
+      ].join('\n');
+    };
 
-    .signature {
-      font-size: 0.85rem;
-      color: #93c5fd;
-      font-weight: bold;
-      letter-spacing: 0.5px;
-    }
+    const formaterFicheRien = (x, idx) => {
+      const puce = idx === 0 && estJoanna(x.membre) ? '🥇' : '•';
+      return [
+        `${puce} *${x.membre}*`,
+        `   └ Montant : *0 FCFA* (0 mois couverts) | ⚠️ Manque à date : *${formaterMontant(x.restePourDate)} FCFA*`
+      ].join('\n');
+    };
 
-    .search-box {
-      width: 100%;
-      max-width: 600px;
-      position: sticky;
-      top: 1rem;
-      z-index: 10;
-      margin-bottom: 0.5rem;
-    }
-
-    input[type="text"] {
-      width: 100%;
-      padding: 1rem 1.2rem;
-      font-size: 1.1rem;
-      border-radius: 14px;
-      border: none;
-      background-color: var(--card-bg);
-      color: var(--text);
-      outline: none;
-      box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.15), 0 8px 10px -6px rgba(0, 0, 0, 0.1);
-      transition: all 0.2s ease;
-    }
-
-    input[type="text"]:focus {
-      box-shadow: 0 15px 30px -5px rgba(37, 99, 235, 0.3);
-      transform: translateY(-1px);
-    }
-
-    .stats {
-      margin: 0.5rem 0 1rem 0;
-      font-size: 0.9rem;
-      color: #e2e8f0;
-      width: 100%;
-      max-width: 600px;
-      display: flex;
-      justify-content: space-between;
-      font-weight: 500;
-    }
-
-    .results-list {
-      width: 100%;
-      max-width: 600px;
-      display: flex;
-      flex-direction: column;
-      gap: 0.75rem;
-    }
-
-    .card {
-      background-color: var(--card-bg);
-      padding: 1.1rem;
-      border-radius: 12px;
-      border: 1px solid var(--border);
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.05), 0 2px 4px -2px rgba(0, 0, 0, 0.05);
-      transition: transform 0.15s ease, box-shadow 0.15s ease;
-    }
-
-    .card:hover {
-      transform: translateY(-2px);
-      box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1);
-    }
-
-    .card-code {
-      font-size: 1.15rem;
-      font-weight: 700;
-      color: var(--accent);
-      background-color: var(--accent-bg);
-      padding: 0.4rem 0.8rem;
-      border-radius: 8px;
-      letter-spacing: 0.5px;
-      white-space: nowrap;
-    }
-
-    .card-caption {
-      font-size: 0.95rem;
-      padding-right: 0.75rem;
-      line-height: 1.4;
-      color: var(--text);
-      font-weight: 500;
-    }
-
-    .no-result {
-      text-align: center;
-      padding: 2.5rem;
-      color: #f1f5f9;
-      background: rgba(255, 255, 255, 0.1);
-      border-radius: 12px;
-      backdrop-filter: blur(5px);
-      font-size: 1rem;
-    }
-
-    .highlight {
-      background-color: #fde047;
-      color: #854d0e;
-      padding: 0 3px;
-      border-radius: 3px;
-      font-weight: 600;
-    }
-  </style>
-</head>
-<body>
-
-  <header>
-    <h1>Commandes & Désignations</h1>
-    <div class="signature">Dev.Assamoi</div>
-  </header>
-
-  <div class="search-box">
-    <input type="text" id="searchInput" placeholder="Tapez un numéro ou un nom (ex: 85367, Conso...)..." autocomplete="off" autofocus>
-  </div>
-
-  <div class="stats">
-    <span id="resultCount">Chargement...</span>
-  </div>
-
-  <div class="results-list" id="resultsList"></div>
-
-  <script>
-    // Base de données complète intégrée (Fiches 1 à 11)
-    const items = [
-      { code: "61001", caption: "Bureaux Direction Production" },
-      { code: "61002", caption: "Bâtiments magasins et parc à tôles" },
-      { code: "61003", caption: "BATIMENT Peinture Anticorrosion" },
-      { code: "61004", caption: "Bâtiment Chaudronnerie" },
-      { code: "61005", caption: "Bâtiment - Nettoyage Industriel" },
-      { code: "61006", caption: "Bâtiment Menuiserie" },
-      { code: "61008", caption: "Bâtiment Services généraux et entretien" },
-      { code: "61009", caption: "GUICHET EXPRESS CARENA - 2016" },
-      { code: "61011", caption: "Bâtiment Mécanique Bord" },
-      { code: "61015", caption: "Bâtiment Maintenance" },
-      { code: "61016", caption: "Direction Générale - Frais généraux" },
-      { code: "61017", caption: "Direction Financière - Frais généraux" },
-      { code: "61018", caption: "Service Informatique - Frais généraux" },
-      { code: "61019", caption: "Direction des Ressources Humaines - Frais généraux" },
-      { code: "61020", caption: "Centre médical CARENA" },
-      { code: "61021", caption: "SERVICE QHSSE - Frais généraux" },
-      { code: "61022", caption: "Parc à tôles N°2" },
-      { code: "61023", caption: "Station lavage" },
-      { code: "61024", caption: "Bâtiment Electricité" },
-      { code: "61025", caption: "Bureaux Administration" },
-      { code: "61026", caption: "Hangar Mag. Bois" },
-      { code: "61028", caption: "Quais" },
-      { code: "61030", caption: "Bâtiment Machine-Outils" },
-      { code: "61031", caption: "Bâtiment Tuyauterie" },
-      { code: "61032", caption: "Bâtiment Manutention-Levage" },
-      { code: "61036", caption: "QUAI SAN PEDRO" },
-      { code: "61037", caption: "Bureaux San Pedro" },
-      { code: "61038", caption: "Bâtiment atelier sauvetage" },
-      { code: "61041", caption: "Hangar Tidex" },
-      { code: "61042", caption: "Hangar & matériel de sablage" },
-      { code: "61045", caption: "Confection clôture et portail" },
-      { code: "61535", caption: "Voirie & caniveaux" },
-      { code: "61536", caption: "Réseau eau & air" },
-      { code: "61537", caption: "Réseau électrique & transformateurs" },
-      { code: "61540", caption: "Peinture voiries et Bâtiments Chantiers" },
-      { code: "61541", caption: "DECHETERIES CHANTIER" },
-      { code: "62101", caption: "Villa n° 01" },
-      { code: "62102", caption: "Villa n° 02" },
-      { code: "62103", caption: "Villa n° 03" },
-      { code: "62105", caption: "Villa n° 05" },
-      { code: "62106", caption: "Villa n° 06" },
-      { code: "62107", caption: "Villa n° 07" },
-      { code: "62108", caption: "Villa n° 08" },
-      { code: "62111", caption: "Villa n° 11" },
-      { code: "62112", caption: "Villa n° 12" },
-      { code: "62113", caption: "Villa n° 13" },
-      { code: "62116", caption: "Villa n° 16" },
-      { code: "62118", caption: "Villa n° 18" },
-      { code: "62119", caption: "Villa n° 19" },
-      { code: "62120", caption: "Villa n° 20" },
-      { code: "62121", caption: "VILLA CONCESSION PACOCI" },
-      { code: "62122", caption: "Studio N°17" },
-      { code: "62124", caption: "BATIMENT INFIRMERIE SALLE DELEGUES" },
-      { code: "62125", caption: "Bloc social - Vestiaires / Santuaire" },
-      { code: "62127", caption: "Cantine CARENA" },
-      { code: "62129", caption: "Concession CARENA" },
-      { code: "62201", caption: "Villa Cocody Ambassade" },
-      { code: "62211", caption: "Concession Assinie Máfia" },
-      { code: "62212", caption: "Concession Assinie Terminal" },
-      { code: "62219", caption: "AMENAGEMENT CLOTURE VILLA COCODY" },
-      { code: "62221", caption: "Studios clients" },
-      { code: "62227", caption: "AMENAGEMENT BUREAU ADMINISTRATIF" },
-      { code: "62234", caption: "REPARATIONS CHARPENTE ATELIER CHAUDRONNERIE" },
-      { code: "62236", caption: "RENFORCEMENT AUVENT ATELIER CHAUDRONNERIE" },
-      { code: "62238", caption: "AMENAGEMENT SALLE DE REUNION" },
-      { code: "62241", caption: "TRAVAUX RESEAU ELECTRIQUE CHANTIER" },
-      { code: "62258", caption: "CONTAINER ECOLE CARENA N°1" },
-      { code: "62259", caption: "CONTAINER ECOLE CARENA N°2" },
-      { code: "62285", caption: "LOCAL ATELIER ABB" },
-      { code: "62500", caption: "Concession Locodjoro" },
-      { code: "62507", caption: "Longchamp appt 7ème étage" },
-      { code: "62508", caption: "VILLA COCODY AMBASSADE" },
-      { code: "63000", caption: "Poste de soudure ARC" },
-      { code: "63008", caption: "Lot pieces tour Cazeneuve" },
-      { code: "63011", caption: "Groupe motopompe" },
-      { code: "63012", caption: "Ventilateur extracteur d'air - Gaine de ventilation - Net. Indus." },
-      { code: "63030", caption: "Chariot Palan Monorail Ekdr Com 3-3" },
-      { code: "63031", caption: "Chariot Palan Monorail Ekdr Com 3-3" },
-      { code: "63035", caption: "POSTE DE SOUDURE TIG" },
-      { code: "63043", caption: "POSTES DE SOUDURE SEMI AUTO" },
-      { code: "63060", caption: "REMISE EN ETAT ALESEUSE CORNAC" },
-      { code: "63061", caption: "BALANCE ELECTRONIQUE KERN" },
-      { code: "63065", caption: "POMPE GRAC XTREME" },
-      { code: "63067", caption: "PALAN 3TONNES 3M HSZ" },
-      { code: "63068", caption: "PALAN 3 TONNES 3M HSZ" },
-      { code: "63069", caption: "TRAVAUX TOUR PETROLIER SCULFORT & CAZENEUVE" },
-      { code: "63073", caption: "FONTAINE REFRIGERANTE - Tuyauterie" },
-      { code: "63075", caption: "CHAUFFE EAU POUR POMPE- Nettoyage Industriel" },
-      { code: "63076", caption: "MARTEAU PIQUEUR" },
-      { code: "63077", caption: "Groupe Electrogène Dorman" },
-      { code: "63078", caption: "COMPRESSEUR AIR IR ROTHARY R1321U 8.5" },
-      { code: "63079", caption: "GROUPE ELECT GM V8 5887 440V/60Hz 220kva" },
-      { code: "63080", caption: "DYNAMOMETRE EXCEL 5 TONNES" },
-      { code: "63081", caption: "Ventilateur électrique FALCH - BASE FAN 15" },
-      { code: "63082", caption: "Raboteuse Guillet de 700" },
-      { code: "63083", caption: "CONSOMMABLES MIG (prolongateur, pince de masse, torche, manomètre)" },
-      { code: "63084", caption: "CONSOMMABLES ARC (prolongateur, pince à souder, pince de masse)" },
-      { code: "63085", caption: "CONSOMMABLES POSTES TIG (torche tig, torche, Manomètre, pince de masse)" },
-      { code: "63086", caption: "CONSOMMABLES POSTES PLASMA (torche plasma, pince de masse)" },
-      { code: "63087", caption: "FOURNITURES GAZ OXY ET AD" },
-      { code: "63088", caption: "CONSOMMABLES CHANFREINEUSE" },
-      { code: "63089", caption: "ENTRETIEN VELOS" },
-      { code: "63090", caption: "BOYAU OXY / AD ET MANOMETRE" },
-      { code: "63091", caption: "CABLE DE SOUDURE" },
-      { code: "63092", caption: "EPI (lunette, bouchon, boléro, gant, guêtre...)" },
-      { code: "63093", caption: "BACHE DE PROTECTION THERMIQUE" },
-      { code: "63094", caption: "CONSOMMABLES TABLE PLASMA" },
-      { code: "63095", caption: "SCIE A RUBAN BTM (DAC 16248)" },
-      { code: "63096", caption: "TOUR CAZENEUVE OPTIMAX 50 (DAC N°16877)" },
-      { code: "63097", caption: "Soudeuse par point (DAC N°21198)" },
-      { code: "63098", caption: "Aspirateur mobile KEMPER (DAC N°23753)" },
-      { code: "63099", caption: "ROULEUSE BAILEIGH (DAC N°16267)" },
-      { code: "63100", caption: "SCIE ALTERNATIVE KASTO (DAC N°21197)" },
-      { code: "63101", caption: "KARCHER HDS 10/20-4 M 200B 380V (MECA BORD)" },
-      { code: "63102", caption: "SCIE A RUBAN ATELIER MENUISERIE (DAC 56108)" },
-      { code: "63110", caption: "Scie alternative VH X 320 1.8kv" },
-      { code: "63112", caption: "POMPE N°1 CM65-200A 400/690-50 30CV - 08/2012" },
-      { code: "63130", caption: "Mortaiseuse Saelfort" },
-      { code: "63158", caption: "TRONCONNEUSE TV 350 - Chaudronnerie" },
-      { code: "63162", caption: "REGULATEUR ORTEA 30KVA OXYTOME - Chaudronnerie" },
-      { code: "63166", caption: "TABLE PLASMA CNC CUTTING" },
-      { code: "63172", caption: "Pompe Centrifuge PENTAX CM65-200A - 2013" },
-      { code: "63173", caption: "Pompe Centrifuge AZCUE MN50-200 - 2013" },
-      { code: "63175", caption: "COMPRESSEUR COMPAIR L 132 (DAC 38689)" },
-      { code: "63176", caption: "Scie à ruban" },
-      { code: "63179", caption: "Scie circulaire" },
-      { code: "63188", caption: "SYSTEME D'ASPIRATION NORBLAST VR55" },
-      { code: "63190", caption: "Déglaçeuse de chemises Grinfing" },
-      { code: "63200", caption: "ENTRETIEN VELO - TUYAUTERIE" },
-      { code: "63201", caption: "BOYAU OXY / AD ET MANOMETRE - TUYAUTERIE" },
-      { code: "63202", caption: "CABLE DE SOUDURE - TUYAUTERIE" },
-      { code: "63203", caption: "AUTOLAVEUSE BR3512 (2015)" },
-      { code: "63204", caption: "APPAREIL A JET D'EAU AQUA SPEED 1100W (2015)" },
-      { code: "63205", caption: "POMPE NXT XTREME N°1 (2015)" },
-      { code: "63206", caption: "POMPE NXT XTREME N°2 (2015)" },
-      { code: "63207", caption: "GROUPE DE FILTRATION UFM050 (2015)" },
-      { code: "63208", caption: "EPI (lunette, bouchon, boléro, gant, guêtre...) - Tuyauterie" },
-      { code: "63209", caption: "CONSOMMABLE MEULEUSE DROITE - TUYAUTERIE" },
-      { code: "63220", caption: "POSTE A SOUDER SAFEX C2 N°1- 2016" },
-      { code: "63221", caption: "POSTE A SOUDER SAFEX C2 N°2 - 2016" },
-      { code: "63222", caption: "NETTOYEUR HP EAU CHAUDE HDS SUPER" },
-      { code: "63223", caption: "POMPE WILDEN PNEUMATIQUE N°1 - 2016" },
-      { code: "63224", caption: "POMPE WILDEN PNEUMATIQUE N°2 - 2016" },
-      { code: "63225", caption: "Pompe de détartrage KAMCO C210" },
-      { code: "63227", caption: "POMPE A INCENDIE HAKA (DAC N°28883)" },
-      { code: "63231", caption: "Presse plieuse Promecam" },
-      { code: "63236", caption: "POSTE A SOUDER BIG RED 500 - 2017" },
-      { code: "63237", caption: "Transformateur et accessoires" },
-      { code: "63255", caption: "Cisailles guillotine" },
-      { code: "63256", caption: "PETITE CISAILLE 63225" },
-      { code: "63284", caption: "Tour Cazeneuve type 725 EP 6 0000" },
-      { code: "63285", caption: "Tour Cazeneuve type 575 EP 3 000" },
-      { code: "63295", caption: "Machine à scier à ruban univers" },
-      { code: "63298", caption: "SCIE A RUBAN" },
-      { code: "63299", caption: "Machine à fraiser Huron KV 6" },
-      { code: "63301", caption: "NETTOYEUR HP AQUA SPEED 1100W" },
-      { code: "63303", caption: "NETTOYEUR HP AQUA SPEED 1100W" },
-      { code: "63304", caption: "NETTOYEUR HP AQUA SPEED 1100W" },
-      { code: "63308", caption: "NETTOYEUR HP AQUA SPEED 1100W" },
-      { code: "63309", caption: "NETTOYEUR HP AQUA SPEED 1100W" },
-      { code: "63315", caption: "Raboteuse de 600" },
-      { code: "63327", caption: "Tour Cazeneuve type 575 EP 1 500" },
-      { code: "63351", caption: "Presse hydraulique Matra" },
-      { code: "63355", caption: "Tour Cazeneuve type 725 EP 2 000" },
-      { code: "63357", caption: "Cintreuse à tube" },
-      { code: "63365", caption: "Aleseuse Pegard" },
-      { code: "63373", caption: "Tronçonneuse" },
-      { code: "63393", caption: "Tour Cazeneuve type 575 15206" },
-      { code: "63403", caption: "SEPARATEUR D'HYDROCARBURE POLYETHYLENE" },
-      { code: "63404", caption: "MODULE DE CHAUFFAGE FALCH" },
-      { code: "63405", caption: "AERO GOMMEUSE COLIBRI - 2016" },
-      { code: "63410", caption: "POMPE CENTRIFUGE GM60 (AZCUE) -2016" },
-      { code: "63422", caption: "AFFUTEUSE VOLLNER TYPE BME" },
-      { code: "63430", caption: "Fraiseuse MU 6" },
-      { code: "63432", caption: "Toupie Chambon type 317" },
-      { code: "63433", caption: "Tour Cazeneuve type 575 EP 1 000" },
-      { code: "63441", caption: "Scie à ruban Winter D900 (Menuiserie)" },
-      { code: "63448", caption: "Dégauchisseuse Sky 995" },
-      { code: "63449", caption: "Mortaiseuse à chaîne 496" },
-      { code: "63454", caption: "Mortaiseuse Dutrannoit type 400" },
-      { code: "63484", caption: "Tour Cazeneuve type 575 EP 2 000" },
-      { code: "63485", caption: "RECTIFIEUSE PLANE ELBE" },
-      { code: "63514", caption: "Poste soudure Safex 22 775" },
-      { code: "63522", caption: "Perceuse GSP M 40 K 150" },
-      { code: "63534", caption: "Tour Cazeneuve type 575 19 309" },
-      { code: "63535", caption: "Tour Cazeneuve type 725 EP 3 000" },
-      { code: "63536", caption: "Tour Sculfort Maxicap 129130" },
-      { code: "63546", caption: "Pont roulant tour 8 (YALE- 5 Tonnes)" },
-      { code: "63556", caption: "Slip 80 tonnes" },
-      { code: "63558", caption: "Slip 300 tonnes" },
-      { code: "63609", caption: "Pompe HP Atumat type 150-P40 2000 t." },
-      { code: "63610", caption: "MACHINE A DECOUPER LES JOINTS" },
-      { code: "63614", caption: "Presse plieuse LVD" },
-      { code: "63615", caption: "Poste soudage buffalo 500 DC" },
-      { code: "63619", caption: "VERIN HYDRAULIQUE YS-70/150 - 2016" },
-      { code: "63620", caption: "MALAXEUR COLLOMIX XO 55 DUO - 2016" },
-      { code: "63621", caption: "MACHINE A POMPER ET A GACHER POLYVALENTE -2016" },
-      { code: "63622", caption: "SYSTEME FIXTURLASER NXA Géo Full - 2016" },
-      { code: "63628", caption: "Grande rouleuse hydraulique" },
-      { code: "63630", caption: "Portique roulant Verlinde 10 tonnes" },
-      { code: "63631", caption: "Scie alternative Uniz" },
-      { code: "63632", caption: "Tour Demoor type 8 255 360 EP 300" },
-      { code: "63635", caption: "POMPE UHP N°4" },
-      { code: "63636", caption: "POMPE UHP N°5" },
-      { code: "63647", caption: "Combiné dégauchisseuse rabot" },
-      { code: "63650", caption: "Cisaille guillotine Comessa" },
-      { code: "63671", caption: "Matériel hydraulique de levage" },
-      { code: "63677", caption: "Poinçonneuse" },
-      { code: "63680", caption: "Groupe soudure Hobart" },
-      { code: "63685", caption: "Tour Geminis" },
-      { code: "63702", caption: "POMPE CENTRIFUGE KSB CPKC1 50-315 (2013)" },
-      { code: "63703", caption: "POMPE CENTRIFUGE AZCUE AN65-250 (2013)" },
-      { code: "63704", caption: "POMPE CENTRIFUGE PEDROLO F50/200A - 2014" },
-      { code: "63705", caption: "POMPE CENTRIFUGE AZCUE MN50-200 - 2016" },
-      { code: "63710", caption: "POMPE CENTRIFUGE MONOBLOC IBERMAT MN50-250 N°1 (DOCK 11 000T)" },
-      { code: "63711", caption: "POMPE CENTRIFUGE MONOBLOC IBERMAT MN50-250 N°2 (DOCK 11 000T)" },
-      { code: "63725", caption: "Groupe électrogène Caterpillar" },
-      { code: "63726", caption: "Groupe électrogène Caterpillar" },
-      { code: "63727", caption: "G.E CATERPILLAR 300 KVA DOCK 10 000 T" },
-      { code: "63729", caption: "Grue Liebher n° 6" },
-      { code: "63730", caption: "RESERVOIR D'AIR COMPRIME" },
-      { code: "63735", caption: "Pompe Woma 10 000 t." },
-      { code: "63764", caption: "Groupe électrogène SMB mobile 220 v." },
-      { code: "63767", caption: "Transfo 630 kva 15 kv b 2" },
-      { code: "63770", caption: "Groupe électrogène (ex-informatique)" },
-      { code: "63774", caption: "Grue à tour Liebherr n° 3" },
-      { code: "63779", caption: "Pompe Draco 218-174" },
-      { code: "63794", caption: "Groupe motopompe Richier P 200" },
-      { code: "63795", caption: "Four à sable n° 01" },
-      { code: "63796", caption: "Four à sable n° 02" },
-      { code: "63800", caption: "Perceuse à colonne" },
-      { code: "63801", caption: "Poinçonneuse" },
-      { code: "63803", caption: "Outillage S.I.R" },
-      { code: "63804", caption: "Poste distribution gas-oil & citernes" },
-      { code: "63812", caption: "POMPE UHP N°1" },
-      { code: "63813", caption: "Aleseuse Cornac" },
-      { code: "63814", caption: "Transfo 160 KVA" },
-      { code: "63816", caption: "POMPE WILDEN - Nettoyage Industriel" },
-      { code: "63817", caption: "POMPE INCENDIE" },
-      { code: "63828", caption: "RECTIFIEUSE DE SIEGE DE CULASSES HUNGER" },
-      { code: "63834", caption: "Compresseur Ingersoll Rand" },
-      { code: "63838", caption: "COMPRESSEUR ATLAS COPCO" },
-      { code: "63839", caption: "Pont roulant 12,5T." },
-      { code: "63842", caption: "SCIE VERTICALE A RUBAN" },
-      { code: "63844", caption: "EUROULEUR DE CABLE HYDRAULIQUE" },
-      { code: "63848", caption: "Réseau distr. oxygène acétylène" },
-      { code: "63849", caption: "Scie à métaux alternative" },
-      { code: "63850", caption: "Perceuse à colonne" },
-      { code: "63852", caption: "Presse 150 T. Stenhoj" },
-      { code: "63854", caption: "Fraiseuse Ernault Somua Z 1 C" },
-      { code: "63855", caption: "Perceuse Tago 1 600" },
-      { code: "63859", caption: "Grue à tour N°2 Liebher" },
-      { code: "63860", caption: "Ponts roulants 6,5 t." },
-      { code: "63863", caption: "LOT ECHAFAUDAGE" },
-      { code: "63869", caption: "Pompe Guignard" },
-      { code: "63870", caption: "Poste à souder GYS ARC 400 TRI N°42191 (DAC 55830)" },
-      { code: "63871", caption: "Poste à souder GYS ARC 400 TRI N°42192 (DAC 55830)" },
-      { code: "63872", caption: "Poste à souder GYS ARC 400 TRI N°42193 (DAC 55830)" },
-      { code: "63873", caption: "Poste à souder GYS ARC 400 TRI N°42194 (DAC 55830)" },
-      { code: "63879", caption: "Palan monorail 2 t." },
-      { code: "63885", caption: "POMPE CM65-200A - 05/2012" },
-      { code: "63895", caption: "PESE ESSIEUX" },
-      { code: "63897", caption: "DEPOUSSIREUR DEP CAP 20KW" },
-      { code: "63915", caption: "GROUPE ELECTROGENE CATERPILLAR 3406" },
-      { code: "63937", caption: "Pistolet Hilti" },
-      { code: "63941", caption: "Groupe électrogène CUMMINS 50KVA 60HZ" },
-      { code: "63945", caption: "Pont roulant CCP-KONE 5 Tonnes" },
-      { code: "63959", caption: "Pompe Centrifuge AZCUE MN50-200 - 2014" },
-      { code: "63960", caption: "Pompe centrifuge de réfrigération AZCUE" },
-      { code: "63962", caption: "PALAN ELECTRIQUE TS 5T TRIPHASE - Sauvetage" },
-      { code: "63963", caption: "Tour Ernault Somua" },
-      { code: "63964", caption: "Groupe électrogène Wilson 166 kva" },
-      { code: "63976", caption: "Mesureur d'épaisseur ultra-son" },
-      { code: "63981", caption: "Poste soudure autonome Genset" },
-      { code: "63984", caption: "Poste à découper PLASMA" },
-      { code: "63985", caption: "Poste soudure 02 163" },
-      { code: "63986", caption: "Pompe Stork CN 80" },
-      { code: "63987", caption: "Pompe Stork CN 50" },
-      { code: "63993", caption: "GRUE A TOUR LIEBHERR N°1 (2015)" },
-      { code: "63994", caption: "POMPE UHP N°2" },
-      { code: "63995", caption: "POMPE UHP N°3" },
-      { code: "64005", caption: "STABILISATEUR DE TENSION 20KVA" },
-      { code: "64006", caption: "PALAN MANUEL 3T LEVVEE 3M" },
-      { code: "64007", caption: "MACHINE A GUEULE DE LOUP - Tuyauterie" },
-      { code: "64008", caption: "GROUPE ELECTROGENE N°1 - DOCK 11000T" },
-      { code: "64009", caption: "GROUPE ELECTROGENE N°2 - DOCK 11000T" },
-      { code: "64010", caption: "GRUE BABORD DOCK 11000T" },
-      { code: "64011", caption: "GRUE TRIBORD DOCK 11000T" },
-      { code: "64014", caption: "Poste soudure Lincoln 1970 435 925" },
-      { code: "64022", caption: "GROUPE ELECTROGENE CAT 300KVA (DAC 40853)" },
-      { code: "64025", caption: "Banc de contrôle des injecteurs HUNGER" },
-      { code: "64026", caption: "Endoscope Endoscam BQ AGMTEC" },
-      { code: "64028", caption: "Perceuse 13 mm" },
-      { code: "64029", caption: "Outillage Réfrigération" },
-      { code: "64030", caption: "Flexible Réfrigération" },
-      { code: "64031", caption: "PALAN A CHAINE 4M 3200 KG" },
-      { code: "64034", caption: "Machine à fileter" },
-      { code: "64039", caption: "ENSEMBLE SYSTEME DE SECURITE" },
-      { code: "64047", caption: "Palan à chaîne 3m 1500 kg" },
-      { code: "64111", caption: "Groupe Electrogène RENAULT" },
-      { code: "64120", caption: "Machine à fileter VIRAX 1630" },
-      { code: "64154", caption: "Appareil de lignage laser" },
-      { code: "64203", caption: "Pompe Graco" },
-      { code: "64206", caption: "VERIN CREUX SIMPLE EFFET 120T - 2016" },
-      { code: "64207", caption: "VERIN CREUX SIMPLE EFFET 61T" },
-      { code: "64208", caption: "ARMOIRE DE COUPLAGE DOCK 10 800 T" },
-      { code: "64519", caption: "Poste cyplasma 40 001 471" },
-      { code: "64528", caption: "Palan Treuil 10 tonnes" },
-      { code: "64530", caption: "Aléseuse portative ELSA Supercombinata SC2 60/1" },
-      { code: "64613", caption: "Sableuse Complete Nob 200" },
-      { code: "64614", caption: "Sableuse Complete Nob 200" },
-      { code: "64902", caption: "Nettoyeur Karcher" },
-      { code: "64903", caption: "Nettoyeur KARCHER - Atelier MAINTENANCE" },
-      { code: "64905", caption: "Nettoyeur KARCHER - Atelier Nettoyage Industriel" },
-      { code: "64918", caption: "CRIC HYDRAULIQUE" },
-      { code: "64920", caption: "PINCE A SOUDER CZ 92 CMU 2000KG" },
-      { code: "64928", caption: "Groupe électrogène Cummins 300 kva" },
-      { code: "64929", caption: "Perceuse électrique à support" },
-      { code: "64934", caption: "REGULATEUR ELECTRODYNAMIQUE DE TENSION" },
-      { code: "64935", caption: "Pompe Atumat mobile" },
-      { code: "64954", caption: "Pince à toles" },
-      { code: "64957", caption: "Petite Rouleuse croqueuse" },
-      { code: "64961", caption: "Perçeuse radiale GSP 407 2663" },
-      { code: "64990", caption: "Pompe Atumat" },
-      { code: "64994", caption: "Compresseur d'air Sirius" },
-      { code: "64995", caption: "Centrale d'air" },
-      { code: "65028", caption: "Remorque longue (Manutention)" },
-      { code: "65066", caption: "Remorque" },
-      { code: "65118", caption: "Remorque" },
-      { code: "65160", caption: "Tracteur International type 384" },
-      { code: "65195", caption: "Grue Coles" },
-      { code: "65203", caption: "Tracteur 9481 AY 01" },
-      { code: "65204", caption: "Remorque Protiss" },
-      { code: "65242", caption: "Fourchette Cat. V 80 D" },
-      { code: "65243", caption: "Fourchette Cat. V 80 E" },
-      { code: "65272", caption: "Camion Mitshubishi 1553 CB 01" },
-      { code: "65277", caption: "Tracteur Godet" },
-      { code: "65282", caption: "Fourchette Hyster" },
-      { code: "65286", caption: "Fourchette Caterpillar" },
-      { code: "65288", caption: "Fourchette Hyster 8269 CV 01" },
-      { code: "65297", caption: "Camionnette KIA 6880 CG 01" },
-      { code: "65307", caption: "Pick Up Mazda 1820 CP 01" },
-      { code: "65311", caption: "Pick Up Mazda 4557 CS 01" },
-      { code: "65314", caption: "Isuzu 9 tonnes" },
-      { code: "65328", caption: "CITROEN C4 AIRCROSS - 3158 JE 01 - Anatole K" },
-      { code: "65329", caption: "CITROEN C4 AIRCROSS - 4517 JE 01 - Séraphin O" },
-      { code: "65349", caption: "Dacia Logan 140 FA 01 (2009/ Y.Perret)" },
-      { code: "65350", caption: "Dacia Logan 141 FA 01 (2009 /Ronan LEBAIL)" },
-      { code: "65351", caption: "MITSUBISHI PAJERO 131 FB 01" },
-      { code: "65360", caption: "DACIA LODGY 1.6L 5148 GE 01 (V. MATHIEU)" },
-      { code: "65361", caption: "VOITURETTE ELECTRIQUE N°1" },
-      { code: "65362", caption: "VOITURETTE ELECTRIQUE N°2" },
-      { code: "65364", caption: "MAZDA BT 50 - 2016 (Dir.Tech)" },
-      { code: "65365", caption: "RENAULT LOGAN 1.2L 7586 HA 01 (AGT SURETE) - 2016" },
-      { code: "65366", caption: "Mitsubishi L200 184 HK 01- Manutention 2016" },
-      { code: "65367", caption: "MITSUBISHI L200 936 HL 01 - ADMINISTRATION" },
-      { code: "65368", caption: "RENAULT DUSTER 5981 HP 01 - Yann PERRET" },
-      { code: "65371", caption: "HYUNDAI SANTA FE (DRH) - 2018" },
-      { code: "65372", caption: "KIA SORENTO 2019 - DAF" },
-      { code: "65373", caption: "DUSTER WWW6588CI01 DAC44436( LEBORGNE)" },
-      { code: "65374", caption: "DUSTER WWW6589CI01 DAC44580 (PLUCINSKI)" },
-      { code: "65375", caption: "DUSTER WWW6629CI01 DAC44587 (LAMAISON)" },
-      { code: "65501", caption: "Grue à tour BPR n° 5 type GT 229 B" },
-      { code: "65502", caption: "Grue à tour Richier n° 4 GT 1295" },
-      { code: "65504", caption: "Fourchette Cat. DP 115" },
-      { code: "65505", caption: "Grue Pinguely (60 t)" },
-      { code: "65506", caption: "GRUE FLOTTANTE PIC-BOEUF" },
-      { code: "65507", caption: "GRUE A TOUR N°5 TEREX" },
-      { code: "65508", caption: "GRUE A TOUR N°2 TEREX" },
-      { code: "65509", caption: "GRUE A TOUR N°4 TEREX (DAC 45659)" },
-      { code: "65512", caption: "NACELLE HAULOTTE N°4 HA18PX (Peinture)" },
-      { code: "65513", caption: "NACELLE ARTICULEE HAULOTTE N°1" },
-      { code: "65514", caption: "CHARIOT ELEVATEUR HYSTER H7" },
-      { code: "65515", caption: "Chariot élévateur Hyster H3.0FT" },
-      { code: "65518", caption: "VOITURETTE YAMAHA G29E" },
-      { code: "65519", caption: "NACELLE HAULOTTE N°2 (2015)" },
-      { code: "65520", caption: "NACELLE HAULOTTE N°3 (2015)" },
-      { code: "65521", caption: "PEUGEOT 2008 4x2 (2015 - F. BLEDOU)" },
-      { code: "65523", caption: "CHARIOT ELEVATEUR 5 TONNES H5.0FT - 4000 MM (2015)" },
-      { code: "65524", caption: "CHARIOT ELEVATEUR 5 TONNES H5.0FT - 6000 MM (2015)" },
-      { code: "65525", caption: "CHARIOT ELEVATEUR HYSTER H3 FORTENS" },
-      { code: "65526", caption: "CHARIOT ELEVATEUR HYSTER H7.0FT de 7 tonnes" },
-      { code: "66002", caption: "ENTRETIEN PALANS - Chaudronnerie" },
-      { code: "66521", caption: "Homologation soudeurs" },
-      { code: "66522", caption: "Homologation soudeurs" },
-      { code: "66801", caption: "Petit matériel électrique Chaudronnerie" },
-      { code: "66802", caption: "Petit matériel électrique Tuyauterie" },
-      { code: "66803", caption: "Petit matériel électrique Electricité" },
-      { code: "66805", caption: "Petits matériels électriques - Peinture anticorrosion" },
-      { code: "66806", caption: "Petit matériel électrique Machine-Outils" },
-      { code: "66810", caption: "Petit matériel électrique - Nettoyage Industriel" },
-      { code: "66817", caption: "Palans" },
-      { code: "66818", caption: "OUTILLAGE VANNES" },
-      { code: "66819", caption: "Petit matériel et outillage - Nettoyage industriel" },
-      { code: "66821", caption: "Petit matériel et outillage Chaudronnerie" },
-      { code: "66822", caption: "Petit matériel et outillage Tuyauterie" },
-      { code: "66823", caption: "Petit matériel et outillage Electricité" },
-      { code: "66824", caption: "Petit matériel et outillage Menuiserie" },
-      { code: "66826", caption: "Petit matériel et outillage Machine-Outils" },
-      { code: "66827", caption: "Petit matériel et outillage Mécanique Bord" },
-      { code: "66828", caption: "Petit matériel et outillage Manutention" },
-      { code: "66829", caption: "Petit matériel et outillage Peinture" },
-      { code: "66831", caption: "Chariots oxygène-acétylène" },
-      { code: "66834", caption: "Petit matériel et outillage - Maintenance" },
-      { code: "66858", caption: "Matériel & mobilier de bureau Net. Industriel" },
-      { code: "66859", caption: "Matériel & mobilier de bureau Peinture" },
-      { code: "66861", caption: "Matériel & mobilier de bureau Chaudronnerie" },
-      { code: "66862", caption: "Matériel & mobilier de bureau Tuyauterie" },
-      { code: "66863", caption: "Matériel & mobilier de bureau Electricité" },
-      { code: "66864", caption: "Matériel & mobilier de bureau Menuiserie" },
-      { code: "66865", caption: "Matériel & mobilier de bureau Direction Production" },
-      { code: "66867", caption: "Matériel & mobilier de bureau Mécanique Bord" },
-      { code: "66868", caption: "Matériel & mobilier de bureau Manutention" },
-      { code: "66880", caption: "SYSTEME QUALITE - HYGIENE - SECURITE - ENVIRONNEMENT" },
-      { code: "66892", caption: "Entretiens divers & Nettoyage Chantier" },
-      { code: "66910", caption: "CITERNES 1 A 6 & ENLEVEMENT RESIDUS" },
-      { code: "66912", caption: "TABLEAU MOBILE" },
-      { code: "67016", caption: "Plate 100 tonnes 8 X 5" },
-      { code: "67017", caption: "4e Dock flottant 10 800 tonnes" },
-      { code: "67023", caption: "Plate d'écartement du 10 000 tonnes" },
-      { code: "67024", caption: "Dock flottant 2 000 tonnes" },
-      { code: "67030", caption: "Catamaran hydrocarbure" },
-      { code: "67032", caption: "Remorqueur Mossi" },
-      { code: "67035", caption: "Vedette Guere" },
-      { code: "67037", caption: "Plate de servitude (20 x 10)" },
-      { code: "67038", caption: "PONTONS INCENDIE - HSE" },
-      { code: "67040", caption: "Dock flottant 10 000 tonnes" },
-      { code: "67042", caption: "Ponton et grue flottante Antoinette 22 X 16" },
-      { code: "67044", caption: "Plate flottante 8m x 5m x 1,25m (2019)" },
-      { code: "67047", caption: "Vedette Samba" },
-      { code: "67048", caption: "Vedette Gbele" },
-      { code: "67049", caption: "SKIFF OKOU" },
-      { code: "67061", caption: "Plate de 140 tonnes n° 1 20 X 8" },
-      { code: "67062", caption: "Plate de 140 tonnes n° 2 20 X 8" },
-      { code: "67066", caption: "Plate 700 tonnes 32 X 10" },
-      { code: "67068", caption: "Remorqueur Ebra" },
-      { code: "67072", caption: "Remorqueur Abroka" },
-      { code: "67075", caption: "Chariot skiff" },
-      { code: "69005", caption: "FRAIS FORMATION" },
-      { code: "69009", caption: "PROJET POINTAGE ELECTRONIQUE" },
-      { code: "77043", caption: "TRAVAUX AMENAGEMENT CABINE DE SABLAGE - 2016" },
-      { code: "77056", caption: "CONSTRUCTION HANGAR UHP - THP" },
-      { code: "77060", caption: "TRAVAUX RENOVATION QUAIS" },
-      { code: "77069", caption: "ENTRETIEN TRANSFORMATEURS & REMPLACEMENT 8 CELLULES ELECTRIQUE" },
-      { code: "77076", caption: "TRAVAUX DOCK 10 000T - EX 2022 (DAC44998)" },
-      { code: "77077", caption: "ETUDE DE STABILITE DOCK CARENA" },
-      { code: "77080", caption: "TRAVAUX DE DRAGAGE DE LA FOSSE DU DOCK 2000T (DAC 46079)" },
-      { code: "83022", caption: "CONSO. GROUPE ELECTROGENE CAT (DAC 40853)" },
-      { code: "83075", caption: "CONSO. CHAUFFE EAU POUR POMPE- Nettoyage Industriel" },
-      { code: "83077", caption: "Consommation groupe electrogene Dorman" },
-      { code: "83101", caption: "CONSO.KARCHER HDS 10/20-4 M 200B 380V (MECA BORD)" },
-      { code: "83227", caption: "Conso. POMPE A INCENDIE HAKA (DAC N°28883)" },
-      { code: "83236", caption: "Conso. POSTE A SOUDER BIG RED 500 - 2017" },
-      { code: "83597", caption: "Consom. four à sable" },
-      { code: "83635", caption: "Conso POMPE UHP N°4" },
-      { code: "83636", caption: "Conso POMPE UHP N°5" },
-      { code: "83680", caption: "Consom. Groupe Hobart n°3" },
-      { code: "83725", caption: "Consom. groupe électrogène Caterpillar" },
-      { code: "83726", caption: "Consom. groupe électrogène Caterpillar" },
-      { code: "83727", caption: "Conso G.E CATERPILLAR 300 KVA DOCK 10 000 T" },
-      { code: "83764", caption: "Consom. groupe SMB mobile 220 v. 300KVA" },
-      { code: "83770", caption: "Consom. groupe électrogène (ex-informatique)" },
-      { code: "83794", caption: "Conso. Groupe motopompe Richier P 200" },
-      { code: "83795", caption: "Consom. four à sable n° 1" },
-      { code: "83796", caption: "Consom. four à sable n° 2" },
-      { code: "83812", caption: "Conso. POMPE UHP N°1" },
-      { code: "83834", caption: "Conso. Compresseur Ingersoll Rand" },
-      { code: "83838", caption: "Consom. Compress. Atlas Copco" },
-      { code: "83915", caption: "CONSO GRPE ELECTROGENE CATERP 3406" },
-      { code: "83936", caption: "Conso groupe soudure lincoln E500" },
-      { code: "83941", caption: "Conso groupe électrogène CUMMINS 510 kva" },
-      { code: "83964", caption: "Cons groupe electrogène Mobile" },
-      { code: "83981", caption: "Conso. Poste soudure autonome Genset" },
-      { code: "83994", caption: "Conso. POMPE UHP N°2" },
-      { code: "83995", caption: "Conso. POMPE UHP N°3" },
-      { code: "84111", caption: "Conso. Groupe électrogène RENAULT" },
-      { code: "84903", caption: "Conso. Nettoyeur KARCHER - Atelier MAINTENANCE" },
-      { code: "84905", caption: "Conso. Nettoyeur KARCHER - Atelier Nettoyage Industriel" },
-      { code: "85160", caption: "Consom. tracteur International type 384" },
-      { code: "85190", caption: "Consom. grue Pinguely (100 t)" },
-      { code: "85195", caption: "Consom. grue Coles" },
-      { code: "85203", caption: "Consom. tracteur 9481 AY 01" },
-      { code: "85277", caption: "Consom. tracteur Godet" },
-      { code: "85282", caption: "Consom. fourchette Hyster" },
-      { code: "85307", caption: "Consom. pick up Mazda 1820 CP 01" },
-      { code: "85311", caption: "Consom. pick up Mazda 4557 CS 01" },
-      { code: "85314", caption: "Consom. Isuzu 9 tonnes" },
-      { code: "85318", caption: "Consom. Peugeot Partner 5872 CY 01" },
-      { code: "85328", caption: "Conso CITROEN C4 AIRCROSS - Anatole K" },
-      { code: "85329", caption: "Conso CITROEN C4 AIRCROSS - Séraphin O" },
-      { code: "85349", caption: "Dacia Logan 140 FA 01 (2009/ Y.Perret)" },
-      { code: "85350", caption: "Dacia Logan 141 FA 01 (2009 /Ronan LEBAIL)" },
-      { code: "85351", caption: "Consommation Mitsubishi pajero 131 FB 01" },
-      { code: "85360", caption: "Conso DACIA LODGY 1.6 L (V. MATHIEU)" },
-      { code: "85364", caption: "Conso. MAZDA BT 50 - 2016 (Dir.Tech)" },
-      { code: "85365", caption: "Consom. RENAULT LOGAN 1.2L (AGT SURETE) - 2016" },
-      { code: "85366", caption: "Conso Pick-up Mitsubishi L200 - Manutention 2016" },
-      { code: "85367", caption: "Conso MITSUBISHI L200 936 HL 01 - ADMINISTRATION" },
-      { code: "85368", caption: "Conso. RENAULT DUSTER 3388WW01 - Yann PERRET" },
-      { code: "85369", caption: "Conso. RENAULT DOKKER VAN 1.5 L - 8841WW01 (Supply Chain)" },
-      { code: "85375", caption: "CONSO DUSTER WWW6629CI01 DAC44587 (LAMAISON)" },
-      { code: "85503", caption: "Consom. grue mobile" },
-      { code: "85504", caption: "Consom. fourchette Cat." },
-      { code: "85506", caption: "Conso. GRUE FLOTTANTE PIC-BOEUF" },
-      { code: "85507", caption: "Conso. GRUE A TOUR N°5 TEREX" },
-      { code: "85512", caption: "Conso NACELLE HAULOTTE N°4 HA18PX (Peinture)" },
-      { code: "85513", caption: "CONSO NACELLE ARTICULEE HAULOTTE N°1" },
-      { code: "85514", caption: "Conso CHARIOT ELEVATEUR HYSTER H7" },
-      { code: "85515", caption: "Conso. Chariot élévateur Hyster H3.0FT" },
-      { code: "85517", caption: "Conso MITSUBISHI PICK UP - 5984 GP 01 (Administration)" },
-      { code: "85519", caption: "Conso NACELLE HAULOTTE N°2 (2015)" },
-      { code: "85520", caption: "Conso NACELLE HAULOTTE N°3 (2015)" },
-      { code: "85521", caption: "Conso PEUGEOT 2008 4x2 (2015 - F. BLEDOU)" },
-      { code: "85522", caption: "Conso MITSUBISHI L200 184 GV 01 (2015 - MAGASIN)" },
-      { code: "85523", caption: "Conso. CHARIOT ELEVATEUR 5 TONNES H5.0FT - 4000 MM (2015)" },
-      { code: "85524", caption: "Conso. CHARIOT ELEVATEUR 5 TONNES H5.0FT - 6000 MM (2015)" },
-      { code: "85525", caption: "CONSO CHARIOT ELEVATEUR HYSTER H3 FORTENS" },
-      { code: "85526", caption: "CONSO. CHARIOT ELEVATEUR HYSTER H7.0FT de 7 tonnes" },
-      { code: "87000", caption: "Consom. compresseur Bauer plongeurs" },
-      { code: "87017", caption: "Conso. 4e Dock flottant 10 800 tonnes" },
-      { code: "87024", caption: "Consom. dock flottant 2 000 tonnes" },
-      { code: "87032", caption: "Consom. remorqueur Mossi" },
-      { code: "87035", caption: "Consom. vedette Guere" },
-      { code: "87038", caption: "Conso. PONTONS INCENDIE - HSE" },
-      { code: "87040", caption: "Consom. dock 10 000 tonnes" },
-      { code: "87042", caption: "Consom. ponton et grue flottante" },
-      { code: "87047", caption: "Consom. vedette Samba" },
-      { code: "87048", caption: "Consom. vedette Gbele" },
-      { code: "87068", caption: "Conso. Remorqueur Ebra" },
-      { code: "87072", caption: "Conso. remorqueur Abroka" }
+    const lignes = [
+      '📋 *SUIVI DES COTISATIONS CONTINUES (400 FCFA / MOIS — DEPUIS OCT. 2026)* 🪙',
+      `📌 *Attendu à date (${moisAttendusADate} mois) :* ${formaterMontant(attenduADate)} FCFA  |  ⚠️ *En retard :* ${totalEnRetard}`,
+      '♾️ *Rythme :* 400 FCFA / mois (continue en 2027 et au-delà)',
+      '',
+      '━━━━━━━━━━━━━━━━━━━━',
+      `✅ *PERSONNES À JOUR (≥ ${formaterMontant(attenduADate)} FCFA — ${aJourTries.length})*`,
+      '━━━━━━━━━━━━━━━━━━━━',
+      '',
+      ...(aJourTries.length ? aJourTries.map(formaterFicheAJour) : ['• Aucune']),
+      '',
+      '━━━━━━━━━━━━━━━━━━━━',
+      `🟡 *EN RETARD PARTIEL (< ${formaterMontant(attenduADate)} FCFA — ${retardPartielTries.length})*`,
+      '━━━━━━━━━━━━━━━━━━━━',
+      '',
+      ...(retardPartielTries.length ? retardPartielTries.map(formaterFicheRetard) : ['• Aucune']),
+      '',
+      '━━━━━━━━━━━━━━━━━━━━',
+      `🔴 *RIEN DONNÉ (0 FCFA — ${rienDonneTries.length})*`,
+      '━━━━━━━━━━━━━━━━━━━━',
+      '',
+      ...(rienDonneTries.length ? rienDonneTries.map(formaterFicheRien) : ['• Aucune'])
     ];
 
-    function normalizeStr(str) {
-      return str.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
-    }
+    return lignes.join('\n').replace(/\n{3,}/g, '\n\n');
+  } catch (err) {
+    console.error('Erreur getStatutsCotisationsReport :', err);
+    return '❌ Erreur calcul des statuts.';
+  }
+}
 
-    function escapeRegex(str) {
-      return str.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    }
+async function getImpayesReport() {
+  if (!db) return '⚠️ Firebase indisponible.';
+  try {
+    const txSnap = await db.collection('transactions').get();
+    const totauxParCle = new Map();
 
-    function highlightText(originalText, words) {
-      if (!words.length) return originalText;
-      const normText = normalizeStr(originalText);
-      const ranges = [];
+    txSnap.docs.forEach((doc) => {
+      const data = doc.data();
+      const nom = obtenirNomTransaction(data);
+      const montant = obtenirMontantTransaction(data);
+      const cle = normaliserNom(nom);
+      if (cle) {
+        totauxParCle.set(cle, (totauxParCle.get(cle) || 0) + montant);
+      }
+    });
 
-      words.forEach(w => {
-        if (!w) return;
-        const escaped = escapeRegex(w);
-        const regex = new RegExp(escaped, 'g');
-        let match;
-        while ((match = regex.exec(normText)) !== null) {
-          ranges.push([match.index, match.index + match[0].length]);
-        }
-      });
+    const moisAttendusADate = calculerMoisAttendusDepuisDebut(new Date());
+    const attenduADate = moisAttendusADate * COTISATION_MENSUELLE;
+    const enRetard = [];
 
-      if (!ranges.length) return originalText;
+    for (const membre of LISTE_OFFICIELLE_MEMBRES) {
+      const cleMembre = normaliserNom(membre);
+      let total = totauxParCle.get(cleMembre) || 0;
 
-      ranges.sort((a, b) => a[0] - b[0]);
-      const merged = [ranges[0]];
-      for (let i = 1; i < ranges.length; i++) {
-        const prev = merged[merged.length - 1];
-        if (ranges[i][0] <= prev[1]) {
-          prev[1] = Math.max(prev[1], ranges[i][1]);
-        } else {
-          merged.push(ranges[i]);
+      if (total === 0) {
+        for (const [cleTx, val] of totauxParCle.entries()) {
+          if (cleTx.includes(cleMembre) || cleMembre.includes(cleTx)) {
+            total += val;
+          }
         }
       }
 
-      let result = '';
-      let cursor = 0;
-      for (const [start, end] of merged) {
-        result += originalText.slice(cursor, start);
-        result += `<span class="highlight">${originalText.slice(start, end)}</span>`;
-        cursor = end;
-      }
-      result += originalText.slice(cursor);
-      return result;
-    }
-
-    const searchInput = document.getElementById('searchInput');
-    const resultsList = document.getElementById('resultsList');
-    const resultCount = document.getElementById('resultCount');
-
-    function displayResults(query = "") {
-      const cleanQuery = normalizeStr(query.trim());
-      resultsList.innerHTML = "";
-
-      const queryWords = cleanQuery ? cleanQuery.split(/\s+/) : [];
-
-      const filtered = items.filter(item => {
-        if (!queryWords.length) return true;
-        const cleanCode = normalizeStr(item.code);
-        const cleanCaption = normalizeStr(item.caption);
-
-        return queryWords.every(word => {
-          const singularWord = word.replace(/[sx]$/, '');
-          return cleanCode.includes(word) || cleanCaption.includes(word) ||
-                 (singularWord.length > 2 && cleanCaption.includes(singularWord));
+      if (total < attenduADate) {
+        enRetard.push({
+          membre,
+          total,
+          manque: attenduADate - total
         });
-      });
+      }
+    }
 
-      resultCount.textContent = `${filtered.length} résultat(s) trouvé(s)`;
+    const tries = placerJoannaEnTete(
+      enRetard.sort((a, b) => b.total - a.total),
+      (x) => x.membre
+    );
 
-      if (filtered.length === 0) {
-        resultsList.innerHTML = `<div class="no-result">Aucun résultat trouvé pour "${query}"</div>`;
+    if (tries.length === 0) return `🎉 Tout le monde est à jour à date (${formaterMontant(attenduADate)} FCFA) !`;
+
+    return [
+      `⏳ *PERSONNES EN RETARD (< ${formaterMontant(attenduADate)} FCFA — ${moisAttendusADate} mois)* ⚠️`,
+      '',
+      ...tries.map(
+        (x, idx) =>
+          `${idx === 0 && estJoanna(x.membre) ? '🥇' : '❌'} *${x.membre}* — ${formaterMontant(x.total)} FCFA (manque *${formaterMontant(x.manque)} FCFA*)`
+      ),
+      '',
+      `Total en retard : ${tries.length} personne(s)`
+    ].join('\n');
+  } catch {
+    return '❌ Erreur rapport retards.';
+  }
+}
+
+function getEtatConnexionReport() {
+  const etatWA = whatsappConnected ? '🟢 Connecté' : '🔴 Déconnecté';
+  const etatFB = db ? '🟢 Connecté' : '🔴 Indisponible';
+  const heureAbidjan = obtenirDateAbidjan(new Date());
+  const derniereAct = obtenirDateAbidjan(new Date(lastActivityAt));
+
+  return [
+    `📡 *ÉTAT DE CONNEXION ${BOT_NAME}*`,
+    '',
+    `• *WhatsApp :* ${etatWA}`,
+    `• *Tentatives de reconnexion :* ${reconnectAttempts}`,
+    `• *Firebase :* ${etatFB}`,
+    `• *Dernière activité :* ${derniereAct}`,
+    `• *Heure d'Abidjan :* ${heureAbidjan}`
+  ].join('\n');
+}
+
+let texteProgrammeMois = `⛪ *ÉGLISE DES ASSEMBLÉES DE DIEU ABOBO BELLE VILLE - TEMPLE RESTAURATION DIVINE*
+
+📅 *PROGRAMME DE DÉCEMBRE ET DE JANVIER*
+
+🟢 *DÉCEMBRE*
+• *20/12/26* : Adoration: *NANCY* | Célébration: *BERENICE* | 1ère et 2nde Offrande: *MME M'BROH*
+• *27/12/26* : Adoration: *JOANNE* | Célébration: *MME KOULATE* | 1ère et 2nde Offrande: *MME DIBY*
+
+🔵 *JANVIER*
+• *03/01/27* : Adoration: *MME M'BROH* | Célébration: *NANCY* | 1ère et 2nde Offrande: *STEPHANE*
+• *10/01/27* : Adoration: *BERENICE* | Célébration: *JOSEPH* | 1ère et 2nde Offrande: *MME KOULATE*
+• *17/01/27* : Adoration: *NANCY* | Célébration: *JOANNE* | 1ère et 2nde Offrande: *MME DIBY*
+• *24/01/27* : Adoration: *MME M'BROH* | Célébration: *STEPHANE* | 1ère et 2nde Offrande: *BERENICE*
+• *31/01/27* : Adoration: *MME KOULATE* | Célébration: *JOANNE* | 1ère et 2nde Offrande: *NANCY*`;
+
+function formaterDateCibleProgramme(dateRef = new Date()) {
+  const { day, month, year } = obtenirPartsAbidjan(dateRef);
+  const dd = String(day).padStart(2, '0');
+  const mm = String(month).padStart(2, '0');
+  const yy = String(year).slice(-2);
+  return `${dd}/${mm}/${yy}`;
+}
+
+function obtenirLignePassagePourDate(dateRef = new Date()) {
+  const cible = formaterDateCibleProgramme(dateRef);
+  const lignes = texteProgrammeMois.split('\n');
+  const ligneTrouvee = lignes.find((l) => l.includes(cible));
+  return { dateCible: cible, ligne: ligneTrouvee || null };
+}
+
+function obtenirLignePassageDimancheSuivant(dateRef = new Date()) {
+  const jourSemaine = new Date(dateRef.toLocaleString('en-US', { timeZone: TIME_ZONE })).getDay();
+  const decalageJours = jourSemaine === 5 ? 2 : jourSemaine === 6 ? 1 : 0;
+  const dateDimanche = new Date(dateRef.getTime() + decalageJours * 86400000);
+  return obtenirLignePassagePourDate(dateDimanche);
+}
+
+function construireRappelIntervenantsDimanche(titre, dateRef = new Date()) {
+  const { dateCible, ligne } = obtenirLignePassageDimancheSuivant(dateRef);
+  if (!ligne) {
+    return [
+      `${titre} (${dateCible}) 🎤`,
+      '',
+      `Aucun intervenant enregistré pour la date du *${dateCible}* dans le programme actuel.`,
+      '',
+      texteProgrammeMois
+    ].join('\n');
+  }
+
+  const propre = ligne.replace(/^•\s*/, '').replace(/\*/g, '');
+  const parts = propre.split(':');
+  const reste = parts.slice(1).join(':').trim();
+  const blocs = reste.split('|').map(s => s.trim()).filter(Boolean);
+
+  return [
+    `${titre} — *DIMANCHE ${dateCible}* 🎤🙏`,
+    '',
+    'Voici les personnes qui interviennent ce dimanche :',
+    ...blocs.map(b => `• *${b}*`),
+    '',
+    'Que Dieu vous fortifie et vous bénisse ! ✨'
+  ].join('\n');
+}
+
+async function traiterCommande(jid, texte, message, reponseEnVocal = false) {
+  const commande = extraireCommande(texte) || texte.trim().split(/\s+/)[0].toLowerCase();
+  const envoyer = (contenu) => (reponseEnVocal
+    ? envoyerReponseVocale(jid, contenu, message)
+    : envoyerReponse(jid, contenu, message));
+
+  switch (commande) {
+    case '!aide':
+    case '!help':
+      await envoyer(
+        `🤖 *COMMANDES HBOT*\n🆔 !id\n📡 !status / !etat\n🧠 !resetia\n📅 !programme\n🎤 !passage / !dimanche\n🪙 !cotisation / !c\n📋 !statut / !bilan\n⚠️ !retard / !impayes\n🌅 !medit`
+      );
+      return true;
+    case '!id':
+      await envoyer(`🆔 ID : ${jid}`);
+      return true;
+    case '!status':
+    case '!etat':
+      await envoyer(getEtatConnexionReport());
+      return true;
+    case '!resetia':
+      reinitialiserHistorique(obtenirConversationId(message));
+      await envoyer('🧠 Mémoire réinitialisée !');
+      return true;
+    case '!programme':
+      await envoyer(texteProgrammeMois);
+      return true;
+    case '!passage':
+    case '!dimanche':
+      await envoyer(construireRappelIntervenantsDimanche('🎤 *INTERVENANTS DU DIMANCHE*', new Date()));
+      return true;
+    case '!cotisation':
+    case '!cotisations':
+    case '!c':
+      await envoyer(await getCotisationsReport());
+      return true;
+    case '!statut':
+    case '!bilan':
+      await envoyer(await getStatutsCotisationsReport());
+      return true;
+    case '!retard':
+    case '!impayes':
+      await envoyer(await getImpayesReport());
+      return true;
+    case '!medit':
+      try {
+        const prompt = 'Génère une courte méditation biblique du matin. Un verset exact, explication simple, encouragement. Max 5 lignes.';
+        const medit = await genererIA(prompt, 'meditation-matin');
+        await envoyer('🌅 *MÉDITATION DU MATIN* 🙏\n\n' + medit + '\n\nExcellente journée ! ✨');
+      } catch {
+        await envoyer('❌ Erreur génération méditation.');
+      }
+      return true;
+    default:
+      return false;
+  }
+}
+
+async function traiterMessage(message) {
+  lastActivityAt = Date.now();
+  if (!message?.message || estMessageDeMoi(message)) return;
+  const jid = obtenirJid(message);
+  if (!jid || jid === 'status@broadcast') return;
+
+  const texte = obtenirTexteMessage(message);
+  const groupe = estMessageDeGroupe(message);
+  const audio = estMessageAudio(message);
+  const mention = estMentionBot(texte, message, audio);
+
+  // Commande écrite avec "!" : exécution immédiate et réponse écrite
+  if (!audio && texte && estCommande(texte)) {
+    await traiterCommande(jid, texte, message, false);
+    return;
+  }
+
+  // En groupe : un message écrit sans mention de HBOT reste en attente
+  if (groupe && !audio && !mention) {
+    if (texte) {
+      await ajouterMemoireGroupe(jid, texte);
+    }
+    return;
+  }
+
+  // Message vocal : transcrit l'audio et répond en vocal si HBOT est appelé en groupe (ou en privé)
+  if (audio) {
+    try {
+      if (!groq) {
+        if (!groupe) {
+          await envoyerReponseVocale(jid, 'La transcription vocale n’est pas configurée pour le moment.', message);
+        }
         return;
       }
 
-      filtered.forEach(item => {
-        const card = document.createElement('div');
-        card.className = 'card';
+      const audioBuffer = await telechargerMedia(message, 'audio');
+      const transcription = (await transcrireAudio(audioBuffer) || '').trim();
+      const appelVocalHbot = contientNomBotVocal(transcription) || mention;
 
-        const captionHTML = queryWords.length
-          ? highlightText(item.caption, queryWords)
-          : item.caption;
+      if (groupe) {
+        console.log(`🎙️ [Groupe] Transcription vocale : "${transcription}" | Appel détecté : ${appelVocalHbot}`);
+      }
 
-        card.innerHTML = `
-          <div class="card-caption">${captionHTML}</div>
-          <div class="card-code">${item.code}</div>
-        `;
-        resultsList.appendChild(card);
-      });
+      // En groupe : attend d'entendre "Hbot" (ou variante / mention) avant d'intervenir
+      if (groupe && !appelVocalHbot) {
+        if (transcription) {
+          await ajouterMemoireGroupe(jid, `[Vocal en attente] ${transcription}`);
+        }
+        return;
+      }
+
+      const texteVocalNettoye = retirerNomBot(transcription) || transcription;
+
+      if (estCommande(texteVocalNettoye)) {
+        await traiterCommande(jid, texteVocalNettoye, message, true);
+        return;
+      }
+
+      if (!texteVocalNettoye || texteVocalNettoye.length < 2) {
+        await envoyerReponseVocale(jid, 'Oui, je t’écoute. Que puis-je faire pour toi ?', message);
+        return;
+      }
+
+      const memoireGroupe = groupe ? await lireMemoireGroupe(jid) : [];
+      let question = texteVocalNettoye;
+      if (memoireGroupe.length) {
+        question += '\n\nContexte mémorisé :\n' + memoireGroupe.slice(-8).map((i) => `- ${i.text}`).join('\n');
+      }
+      const reponse = await genererIA(question, obtenirConversationId(message));
+      if (groupe) await ajouterMemoireGroupe(jid, `[Vocal Hbot] ${transcription}`);
+      await envoyerReponseVocale(jid, reponse, message);
+    } catch (err) {
+      console.error('Erreur traitement vocal :', err);
+      await envoyerReponseVocale(jid, 'Désolé, une erreur est survenue lors du traitement de ton vocal.', message);
+    }
+    return;
+  }
+
+  // Message écrit : répond uniquement par écrit
+  if (texte) {
+    const texteNettoye = groupe ? retirerNomBot(texte) : texte;
+    if (estCommande(texteNettoye || texte)) {
+      await traiterCommande(jid, texteNettoye || texte, message, false);
+      return;
     }
 
-    searchInput.addEventListener('input', (e) => {
-      displayResults(e.target.value);
+    const questionFinale = groupe && !texteNettoye
+      ? 'Bonjour, oui je suis bien là. Comment puis-je t’aider ?'
+      : (texteNettoye || texte);
+
+    const conversationId = obtenirConversationId(message);
+    const memoireGroupe = groupe ? await lireMemoireGroupe(jid) : [];
+    let question = questionFinale;
+    if (memoireGroupe.length) {
+      question += '\n\nContexte mémorisé :\n' + memoireGroupe.slice(-8).map((i) => `- ${i.text}`).join('\n');
+    }
+
+    const reponse = await genererIA(question, conversationId);
+    if (groupe) await ajouterMemoireGroupe(jid, texte);
+
+    await envoyerReponse(jid, reponse, message);
+  }
+}
+
+async function envoyerAuGroupe(texte) {
+  if (!WHATSAPP_GROUP_ID || !sock || !whatsappConnected) return false;
+  try {
+    await sock.sendMessage(WHATSAPP_GROUP_ID, { text: texte });
+    lastActivityAt = Date.now();
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function planifierReconnexion(delaiMs = 5000, raison = 'déconnexion') {
+  if (reconnectTimer) clearTimeout(reconnectTimer);
+  reconnectAttempts += 1;
+  const backoff = Math.min(delaiMs * Math.min(reconnectAttempts, 6), 60000);
+  console.log(`🔄 Reconnexion ${BOT_NAME} prévue dans ${Math.round(backoff / 1000)}s (${raison}, tentative #${reconnectAttempts}).`);
+  reconnectTimer = setTimeout(() => {
+    reconnectTimer = null;
+    connectToWhatsApp().catch(() => {});
+  }, backoff);
+}
+
+async function fermerSocketProprement() {
+  if (!sock) return;
+  try {
+    sock.ev.removeAllListeners('creds.update');
+    sock.ev.removeAllListeners('connection.update');
+    sock.ev.removeAllListeners('messages.upsert');
+    if (typeof sock.end === 'function') sock.end(undefined);
+  } catch {}
+  sock = null;
+}
+
+function demarrerSurveillanceConnexion() {
+  setInterval(async () => {
+    try {
+      const socketOuvert = Boolean(sock?.user?.id) && whatsappConnected;
+      if (!socketOuvert && !connexionEnCours && !reconnectTimer) {
+        planifierReconnexion(4000, 'watchdog déconnecté');
+        return;
+      }
+
+      if (socketOuvert && Date.now() - lastActivityAt > STALE_CONNECTION_MS && sock?.ws?.readyState !== 1) {
+        whatsappConnected = false;
+        planifierReconnexion(3000, 'socket inactif');
+      }
+    } catch (err) {
+      console.error('Erreur watchdog connexion :', err.message);
+    }
+  }, WATCHDOG_INTERVAL_MS);
+}
+
+function configurerCron() {
+  // Méditation matinale chaque jour à 6h30 (heure d'Abidjan)
+  cron.schedule('30 6 * * *', async () => {
+    try {
+      const prompt = 'Génère une courte méditation biblique du matin. Un verset exact, explication simple, encouragement. Max 5 lignes.';
+      const medit = await genererIA(prompt, 'meditation-matin');
+      await envoyerAuGroupe('🌅 *MÉDITATION DU MATIN* 🙏\n\n' + medit + '\n\nExcellente journée ! ✨');
+    } catch {}
+  }, { timezone: TIME_ZONE });
+
+  // Vendredi à 16h00 : rappel des intervenants du dimanche
+  cron.schedule('0 16 * * 5', async () => {
+    try {
+      await envoyerAuGroupe(construireRappelIntervenantsDimanche('🔔 *RAPPEL DU VENDREDI (16H)*', new Date()));
+    } catch {}
+  }, { timezone: TIME_ZONE });
+
+  // Samedi à 14h00 : rappel des intervenants du dimanche
+  cron.schedule('0 14 * * 6', async () => {
+    try {
+      await envoyerAuGroupe(construireRappelIntervenantsDimanche('📌 *RAPPEL DU SAMEDI (14H)*', new Date()));
+    } catch {}
+  }, { timezone: TIME_ZONE });
+
+  const envoyerBilanEtStatuts = async (enTete) => {
+    const rapportCotisations = await getCotisationsReport();
+    const rapportStatuts = await getStatutsCotisationsReport();
+    await envoyerAuGroupe(`${enTete}\n\n${rapportCotisations}\n\n${rapportStatuts}`);
+  };
+
+  // Dimanche à 11h00 : personnes ayant cotisé, à jour et non à jour
+  cron.schedule('0 11 * * 0', async () => {
+    await envoyerBilanEtStatuts('🪙 *POINT DES COTISATIONS DU DIMANCHE (11H) — À JOUR & EN RETARD*');
+  }, { timezone: TIME_ZONE });
+
+  // Chaque dimanche à 17h00
+  cron.schedule('0 17 * * 0', async () => {
+    await envoyerBilanEtStatuts('📢 *BILAN DES COTISATIONS DU DIMANCHE* 🪙');
+  }, { timezone: TIME_ZONE });
+
+  // Chaque lundi à 10h00
+  cron.schedule('0 10 * * 1', async () => {
+    await envoyerBilanEtStatuts('📌 *POINT DES COTISATIONS DU LUNDI* 🪙');
+  }, { timezone: TIME_ZONE });
+
+  // Chaque samedi à 12h00
+  cron.schedule('0 12 * * 6', async () => {
+    await envoyerBilanEtStatuts('🔔 *RAPPEL DES COTISATIONS DU SAMEDI* 🪙');
+  }, { timezone: TIME_ZONE });
+
+  console.log('✅ Crons configurés.');
+}
+
+async function connectToWhatsApp() {
+  if (connexionEnCours) return;
+  connexionEnCours = true;
+  const generation = ++connectionGeneration;
+  try {
+    await fermerSocketProprement();
+    const { state, saveCreds } = await useFirebaseAuthState();
+    const { version } = await fetchLatestBaileysVersion();
+    sock = makeWASocket({
+      version,
+      auth: state,
+      logger: pino({ level: 'silent' }),
+      browser: [BOT_NAME, 'Chrome', '1.0.0'],
+      keepAliveIntervalMs: 25000,
+      retryRequestDelayMs: 2000
     });
+    sock.ev.on('creds.update', saveCreds);
+    sock.ev.on('connection.update', async update => {
+      if (generation !== connectionGeneration) return;
+      const { connection, qr } = update;
+      if (qr) {
+        latestQR = qr;
+        qrDataURL = await QRCode.toDataURL(qr);
+        console.log('📱 QR prêt.');
+      }
+      if (connection === 'open') {
+        whatsappConnected = true;
+        reconnectAttempts = 0;
+        lastActivityAt = Date.now();
+        qrDataURL = null;
+        latestQR = null;
+        console.log(`✅ ${BOT_NAME} connecté.`);
+      }
+      if (connection === 'close') {
+        whatsappConnected = false;
+        const statusCode = (update.lastDisconnect?.error instanceof Boom)
+          ? update.lastDisconnect.error.output?.statusCode
+          : null;
+        if (statusCode === DisconnectReason.loggedOut) {
+          console.log('⚠️ Session déconnectée depuis WhatsApp (loggedOut).');
+        } else {
+          planifierReconnexion(5000, `fermeture (${statusCode || 'réseau'})`);
+        }
+      }
+    });
+    sock.ev.on('messages.upsert', async event => {
+      if (generation !== connectionGeneration || event.type !== 'notify') return;
+      for (const message of event.messages || []) traiterMessage(message).catch(() => {});
+    });
+  } catch {
+    planifierReconnexion(10000, 'erreur initialisation');
+  } finally {
+    connexionEnCours = false;
+  }
+}
 
-    displayResults();
+process.on('uncaughtException', (err) => {
+  console.error('❌ Exception non interceptée :', err.message);
+  whatsappConnected = false;
+  planifierReconnexion(5000, 'uncaughtException');
+});
 
-    if ('serviceWorker' in navigator) {
-      window.addEventListener('load', () => {
-        navigator.serviceWorker.register('./sw.js')
-          .then(reg => console.log('Service Worker enregistré !', reg))
-          .catch(err => console.log('Erreur SW:', err));
-      });
-    }
-  </script>
-</body>
-</html>
+process.on('unhandledRejection', (reason) => {
+  const messageErreur = reason instanceof Error ? reason.message : String(reason || '');
+  if (messageErreur.includes('Unsupported state or unable to authenticate data')) {
+    console.warn('⚠️ Trame WhatsApp ignorée (authentification/déchiffrement impossible).');
+    return;
+  }
+  console.error('❌ Promesse rejetée non gérée :', reason);
+});
+
+const app = express();
+app.get('/', (req, res) => {
+  if (whatsappConnected) return res.send(`<h2>✅ ${BOT_NAME} connecté !</h2><p>Créateur : ${CREATOR_NAME}</p>`);
+  if (!qrDataURL) return res.send(`<h2>⏳ Chargement QR... rafraîchis</h2>`);
+  res.send(`<h2>Scanne ce QR :</h2><img src="${qrDataURL}" style="width:280px"/>`);
+});
+app.get('/health', (req, res) => res.json({
+  status: 'ok',
+  whatsapp: whatsappConnected,
+  reconnectAttempts,
+  time: obtenirDateAbidjan()
+}));
+
+async function demarrer() {
+  app.listen(PORT, '0.0.0.0', () => console.log(`🌐 Serveur ${BOT_NAME} sur ${PORT}`));
+  configurerCron();
+  demarrerSurveillanceConnexion();
+  await connectToWhatsApp();
+}
+demarrer();
